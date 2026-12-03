@@ -46,6 +46,9 @@ int main(int argc, char** argv) {
             t.encode(text, true, {}, ids, err);
             warm = std::min(warm, ms_since(t0));
         }
+        std::printf("IDS:");
+        for (size_t z = 0; z < ids.size(); ++z) std::printf("%s%d", z ? "," : "", ids[z]);
+        std::printf("\n");
         std::printf("tokenizer_bench %s: %zu bytes, %zu tokens, load %.1f ms, cold %.2f ms (%.1f MB/s, %.2f Mtok/s), warm %.2f ms\n",
                     argv[a], text.size(), ids.size(), load_ms, cold, (double) text.size() / 1e3 / cold,
                     (double) ids.size() / 1e3 / cold, warm);

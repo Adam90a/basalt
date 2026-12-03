@@ -353,6 +353,12 @@ int Runtime::init_protocol() {
             }
             std::lock_guard<std::mutex> lk(gent_mu);
             const uint64_t seq = ++gent_seq;
+            if (getenv("BASALT_DEBUG_GENT_IDS")) {
+                std::string dbg = "GENT ids:";
+                for (size_t z = 0; z < tids.size(); ++z) { char b[24]; std::snprintf(b, sizeof b, "%s%d", z ? "," : "", tids[z]); dbg += b; }
+                std::fprintf(stderr, "%s\n", dbg.c_str());
+                std::fflush(stderr);
+            }
             gent_ids[seq] = std::move(tids);
             constexpr size_t kGentIdsMax = 256;
             while (gent_ids.size() > kGentIdsMax) gent_ids.erase(gent_ids.begin());   // cap unclaimed requests

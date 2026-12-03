@@ -215,7 +215,7 @@ int main() {
     cudaStreamCreate(&S0);
     setvbuf(stdout, nullptr, _IONBF, 0);   // the verdict must survive a fault
     // The recurrence takes a chunk of at most CK=16 tokens (the engine feeds it one chunk at a time).
-    for (int T : {16, 17, 18, 19, 20, 24, 31, 32, 33}) {
+    for (int T : {16, 17, 18, 19, 20, 24, 31, 32, 33, 63, 64, 65, 66, 95, 96, 97, 127, 128, 129, 160, 166}) {
         std::printf("=== %d tokens\n", T);
         const Shared sh = make_shared(T);
         const Run r32 = run_gdn(32, sh, T);
