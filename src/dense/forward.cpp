@@ -514,7 +514,7 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     win_attn_out(m, L, T, s, k5);
 }
 
-void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s, const int32_t* tree_parent = nullptr) {
+void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, int64_t pos, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
@@ -525,7 +525,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     a.state = st.gdn + (size_t) gi * st.gdn_floats;
     // the tag carries T: the prompt's window (T = the chunk's rows) and the decode's (T = 1) write
     // the same file names, and the LAST write wins - so the tag has to tell them apart
-    dump_gdn_state(m, T == 1 ? "preD" : "preP", gi, a.state, st.gdn_floats, s);
+    dump_gdn_state(m, ("pre" + std::to_string(pos)).c_str(), gi, a.state, st.gdn_floats, s);
     a.qkv = qkv;
     a.h = b.rec_h + (size_t) gi * kBatch * C;
     a.gate = b.rec_gate + (size_t) gi * kBatch * g.gdn_v_heads;
@@ -534,7 +534,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
-    dump_gdn_state(m, T == 1 ? "postD" : "postP", gi, a.state, st.gdn_floats, s);
+    dump_gdn_state(m, ("post" + std::to_string(pos)).c_str(), gi, a.state, st.gdn_floats, s);
     {
         // --diag-dump: the GDN's output (the fp32 b.y the kernel writes and the bf16 b.xq the
         // projection reads) and the packed buffer's scale, so the delivery can be checked.
@@ -1352,7 +1352,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos) {
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
-            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
+            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, pos, s);
         } else {
             const int ai = m.attn_index[(size_t) il];
             win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai]);
