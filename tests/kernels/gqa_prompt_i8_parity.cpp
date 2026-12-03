@@ -65,6 +65,13 @@ float halff(uint16_t h) {  // a REAL fp16 (IEEE binary16) -> float
     return f;
 }
 
+float bf16f(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 template <class T> T* up(const std::vector<T>& h) {
     T* d = nullptr;
     cudaMalloc(&d, h.size() * sizeof(T));
@@ -164,12 +171,37 @@ void compare(int NH, int NKV, int HD, int T, const char* tag) {
     }
     const auto got = down(d_out, out.size());
 
+
     // ---- the reference, over the cache's own dequantized values
     const auto kcodes = down((const int8_t*) q8.k, code_bytes);
     const auto vcodes = down((const int8_t*) q8.v, code_bytes);
     const auto kscales = down((const uint16_t*) q8.ks, scale_elems);
     const auto vscales = down((const uint16_t*) q8.vs, scale_elems);
     const auto qo_h = down(d_qo, qo.size());
+
+    // ---- the SAME attention through the BF16 entry point, the one the engine calls for an int8 cache
+    // (the engine's chunk writes BF16 queries and takes BF16 output rows; the FP32 entry above is the
+    // one the parity reference was built against, so the BF16 path needs its own check)
+    std::vector<uint16_t> q16((size_t) T * NH * HD), out16((size_t) T * NH * HD, 0);
+    for (size_t i = 0; i < q16.size(); ++i) {
+        const float f = qo_h[i];
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        q16[i] = (uint16_t)(u >> 16);   // the BF16 of the value: the float's high half
+    }
+    uint16_t* d_q16 = up(q16);
+    uint16_t* d_out16 = up(out16);
+    kq::gqa_prompt_attn_bf16(d_q16, NH, n_kv, 0, T, d_out16, nullptr, q8, d_scratch, split_floats, {});
+    {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::printf("    [cuda] the BF16 attention: %s\n", cudaGetErrorString(e));
+            ++fails;
+            return;
+        }
+    }
+    const auto got16 = down(d_out16, out16.size());
+
 
     const double inv_sqrt_hd = 1.0 / std::sqrt((double) HD);
     double worst = 0, scale = 0;
@@ -216,14 +248,21 @@ void compare(int NH, int NKV, int HD, int T, const char* tag) {
     }
     for (size_t i = 0; i < want.size(); ++i) scale = std::max(scale, std::fabs(want[i]));
     for (size_t i = 0; i < want.size(); ++i) worst = std::max(worst, std::fabs(want[i] - (double) got[i]));
+    // the BF16 entry: its queries are the BF16 of the same values and its output rows are BF16, so the
+    // reference is the same, with the query's own BF16 rounding taken into account
+    double worst16 = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const float g16 = bf16f(got16[i]);
+        worst16 = std::max(worst16, std::fabs(want[i] - (double) g16));
+    }
 
     // the 8-bit P V quantizes each probability against the row's largest product over the tile, so the
     // error is a fraction of that scale - not a rounding error.  The tolerance is a percentage of the
     // output's own scale.
     const double tol = 2e-2 * std::max(scale, 1e-6);
-    const bool ok = worst <= tol;
-    std::printf("  %-34s T=%3d: the max |err| %.4g (the scale %.4g, a %.3f%% tolerance)  %s\n", tag, T, worst, scale,
-                100.0 * worst / std::max(scale, 1e-12), ok ? "ok" : "FAIL");
+    const bool ok = worst <= tol && worst16 <= tol;
+    std::printf("  %-34s T=%3d: the fp32 entry's max |err| %.4g, the bf16 entry's %.4g (the scale %.4g, a %.3f%% tolerance)  %s\n",
+                tag, T, worst, worst16, scale, 100.0 * std::max(worst, worst16) / std::max(scale, 1e-12), ok ? "ok" : "FAIL");
     if (!ok) ++fails;
 
     cudaFree(d_qf);
@@ -234,6 +273,8 @@ void compare(int NH, int NKV, int HD, int T, const char* tag) {
     cudaFree(d_qo);
     cudaFree(d_out);
     cudaFree(d_scratch);
+    cudaFree(d_q16);
+    cudaFree(d_out16);
     cudaFree(q8.k);
     cudaFree(q8.v);
     cudaFree(q8.ks);
