@@ -1145,6 +1145,7 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
     chunk_residual(m, L.out, b.yn, VD, T, s);
 
 
+
     // --diag-dump: the state this layer's chunk leaves (the commit replays the pending rows into it after)
     dump_gdn_state(m, "chk", gi, state, st.gdn_floats, s);
 }
