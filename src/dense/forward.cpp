@@ -523,7 +523,9 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.state = st.gdn + (size_t) gi * st.gdn_floats;
-    dump_gdn_state(m, "win", gi, a.state, st.gdn_floats, s);
+    // the tag carries T: the prompt's window (T = the chunk's rows) and the decode's (T = 1) write
+    // the same file names, and the LAST write wins - so the tag has to tell them apart
+    dump_gdn_state(m, T == 1 ? "preD" : "preP", gi, a.state, st.gdn_floats, s);
     a.qkv = qkv;
     a.h = b.rec_h + (size_t) gi * kBatch * C;
     a.gate = b.rec_gate + (size_t) gi * kBatch * g.gdn_v_heads;
@@ -532,7 +534,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
-=======
+    dump_gdn_state(m, T == 1 ? "postD" : "postP", gi, a.state, st.gdn_floats, s);
     {
         // --diag-dump: the GDN's output (the fp32 b.y the kernel writes and the bf16 b.xq the
         // projection reads) and the packed buffer's scale, so the delivery can be checked.
