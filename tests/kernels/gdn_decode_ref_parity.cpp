@@ -143,14 +143,7 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     a.ssm_a = d_ssm_a;
     // the engine sets these too (gdn_args): z is the gate's input, yq the q8_1 rows the kernel WRITES
     std::vector<float> zbuf((size_t) T * hv * S, 0.0f);
-    // the q8_1 output rows: the kernel writes Q81 blocks (36 bytes each) at
-    //   a.yq + t * (value_dim / 32) + head * (S / 32) + rank   (gdn_window.cu:169)
-    // so the buffer is n_tok * (vd / 32) * sizeof(Q81) bytes.  The earlier version of this test sized it
-    // T * hv * S / 32 + 64 BYTES - 36x too small - and the kernel's write ran past the end of the buffer
-    // into the next allocations (the gates among them), which is what made this test report the alpha
-    // and the beta as garbage.
-    const size_t kQ81 = 36;   // half2 ds + int8 qs[32]
-    std::vector<uint8_t> yqbuf((size_t) T * (hv * S / 32) * kQ81 + 256, 0);
+    std::vector<uint8_t> yqbuf((size_t) T * hv * S / 32 + 64, 0);
     float* d_z = up(zbuf);
     void* d_yq = up(yqbuf);
     a.z = d_z;
@@ -171,16 +164,17 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     if (std::getenv("GDN_DEBUG_ARGS"))
         std::printf("    [the gates' arguments] n_tok %d, gates %p, supported %d, h_v %d, h_k %d, n_embd %d\n", T,
                     (void*) d_gates, (int) kg::dec_gdn_rec_supported(a.n_embd), a.h_v, a.h_k, a.n_embd);
-    // the gates: the kernel's own gates kernel writes the alpha/beta rows the recurrence reads
-    // (the alpha at [t * h_v + gh], the beta at [(n_tok + t) * h_v + gh])
+>>>>>>> bd8dcf24 (test: the decode's GDN parity test runs, and what it says)
     kg::dec_gdn_gates(a, T, d_gates, nullptr);
     {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) std::printf("    [cuda] the gates launch: %s\n", cudaGetErrorString(e));
     }
+<<<<<<< HEAD
     // the gates, read NOW: the recurrence below writes into the same buffer (the engine's a.gate and
     // a.beta are the commit's rows; in this test they were the same rows, so the recurrence overwrote
     // the gates it had just read - which is why this test reported the alpha and beta as garbage).
+=======
     const auto gates_out = down(d_gates, gates.size());
     {
         const cudaError_t e = cudaGetLastError();
@@ -195,12 +189,7 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     a.y = d_y;
     // the kernel WRITES these three: the conv output (the normalised q/k/v), and the alpha and beta per
     // token.  Leaving them null is an illegal write, which is what the first version of this test did.
-    // the gate and beta buffers: the engine's are kWindow rows each (the commit's rows), not T - the
-    // recurrence writes a.gate[tid * h_v + gh] and a.beta[tid * h_v + gh] for its own rows, and the
-    // split path adds r0 * h_v to the pointers.
-    const int kGateRows = 16;
-    std::vector<float> hbuf((size_t) T * C, 0.0f), gbuf((size_t) kGateRows * hv, 0.0f),
-        bbuf((size_t) kGateRows * hv, 0.0f);
+    std::vector<float> hbuf((size_t) T * C, 0.0f), gbuf((size_t) T * hv, 0.0f), bbuf((size_t) T * hv, 0.0f);
     float* d_h = up(hbuf);
     float* d_gate = up(gbuf);
     float* d_beta = up(bbuf);
@@ -211,42 +200,12 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     std::vector<float> state_out(state_n + hist_n);
     float* d_state_out = up(state_out);
     a.state_out = d_state_out;
-    // The recurrence, as the ENGINE runs it: the gates come from dec_gdn_gates (the engine's serve path
-    // computes them once per row and head, in a side stream, and the recurrence reads them: the GIN path,
-    // forward.cpp:1549 and 1564).  The earlier version of this test called dec_gdn_rec, which computes its
-    // own gates inside the block - a path the serve path does not take - and then compared the two against
-    // each other.  They disagreed because they are different code paths, not because either was wrong:
-    // dec_gdn_gates matches the formula (a standalone probe confirms it to 8 digits).
-    kg::DecRecArgs ga = a;
-    ga.o = d_y;                         // the raw output
-    ga.gate = d_gate;                   // where the recurrence writes the alpha
-    ga.beta = d_beta;                   // and the beta
-
-    // The recurrence, TWICE - once per path, because the two write different things:
-    //   the PLAIN path (dec_gdn_rec) computes its own gates and WRITES the state and the conv history;
-    //   the SPLIT path (dec_gdn_rec_split) writes the raw output to a.o and then the norm kernel writes
-    //     a.y - it compiles the state commit out (`if constexpr (!SPLIT)`, gdn_window.cu:373), because the
-    //     serve path commits the state later, in gdn_commit_layers, once the acceptance is known.
-    // The reference's output is the RAW one (before the gated RMS norm), so the split path's a.o is what
-    // it is compared with.
-    kg::dec_gdn_rec(ga, T, nullptr);
-    {
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) std::printf("    [cuda] the plain recurrence: %s\n", cudaGetErrorString(e));
-    }
-    {
-        // the split path: the raw output (a.o), then the norm (a.y)
-        kg::DecRecArgs sa = ga;
-        sa.o = d_o;
-        kg::dec_gdn_rec_split(sa, T, nullptr);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) std::printf("    [cuda] the split recurrence: %s\n", cudaGetErrorString(e));
-    }
+    kg::dec_gdn_rec(a, T, nullptr);
     {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) std::printf("    [cuda] the recurrence launch: %s\n", cudaGetErrorString(e));
     }
-    const auto got = down(d_o, obuf.size());
+    const auto got = down(d_y, y.size());
     {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) std::printf("    [cuda] after the recurrence: %s\n", cudaGetErrorString(e));
