@@ -936,6 +936,28 @@ bool read_pack_expert_layout(const std::string& path, PackExpertLayout& L) {
     return !L.layers.empty();
 }
 
+// the pack's `experts` section: its size in bytes
+uint64_t pack_expert_section_bytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return 0;
+    char magic[8] = {};
+    in.read(magic, 8);
+    if (std::memcmp(magic, "BASALTMF", 8) != 0) return 0;
+    uint32_t ver = 0, n = 0;
+    in.read((char*) &ver, 4);
+    in.read((char*) &n, 4);
+    for (uint32_t i = 0; i < n; ++i) {
+        char ent[128];
+        in.seekg(64 + (std::streamoff) i * 128);
+        in.read(ent, 128);
+        uint64_t off, size;
+        std::memcpy(&off, ent + 64, 8);
+        std::memcpy(&size, ent + 72, 8);
+        if (std::strncmp(ent, "experts", 64) == 0 && std::strncmp(ent, "experts.", 8) != 0) return size;
+    }
+    return 0;
+}
+
 bool read_pack_expert(const std::string& path, int layer, int e, const cpu::NativeFmt& f, std::vector<uint8_t>& out) {
     PackExpertLayout L;
     PackExpertLayout::Layer ly;
@@ -948,7 +970,7 @@ bool read_pack_expert(const std::string& path, int layer, int e, const cpu::Nati
     }
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
-    uint64_t base = 0, n_expert = 512;
+    uint64_t base = 0, n_expert = 0, sec_size = 0, meta_off = 0, meta_size = 0, stride = 0;
     char magic[8] = {};
     in.read(magic, 8);
     if (std::memcmp(magic, "BASALTMF", 8) == 0) {   // header (64 B) then 128-byte entries: name[64], off, size, ...
@@ -962,7 +984,14 @@ bool read_pack_expert(const std::string& path, int layer, int e, const cpu::Nati
             uint64_t off, size;
             std::memcpy(&off, ent + 64, 8);
             std::memcpy(&size, ent + 72, 8);
-            if (std::strncmp(ent, "experts", 64) == 0) base = off;
+            if (std::strncmp(ent, "experts", 64) == 0 && std::strncmp(ent, "experts.", 8) != 0) {
+                base = off;
+                sec_size = size;
+            }
+            if (std::strncmp(ent, "meta", 64) == 0) {
+                meta_off = off;
+                meta_size = size;
+            }
             if (std::strncmp(ent, "experts.layout", 64) == 0) {
                 std::string text(size, '\0');
                 in.seekg((std::streamoff) off);
@@ -972,12 +1001,44 @@ bool read_pack_expert(const std::string& path, int layer, int e, const cpu::Nati
             }
         }
         if (base == 0) return false;
+        if (n_expert == 0 && meta_size > 0) {
+            // No experts.layout: the pack's meta section says how many layers the experts section holds and
+            // how many bytes one expert's blob takes, so the experts per layer = the section's size /
+            // (the layers * one expert's bytes).  The default of 512 that this used to assume is wrong for the
+            // 122B (256), and it read the WRONG LAYER's blob for every layer past the first - which is what
+            // made the CPU tier look broken.
+            //
+            // The pack's blob is the format's blob padded up to a multiple of 144 (the dense MoE's
+            // blob_bytes), so the stride here is the META's blob_bytes, not the format's f.bytes.
+            // the whole meta: its keys are in the file's order, and the "experts" object comes after the
+            // big "sources" and "tensors" arrays
+            std::string meta((size_t) meta_size, '\0');
+            in.seekg((std::streamoff) meta_off);
+            in.read(meta.data(), (std::streamsize) meta.size());
+            uint64_t layers = 0, blob = 0;
+            if (const size_t at = meta.find("\"layers\":"); at != std::string::npos)
+                layers = std::strtoull(meta.c_str() + at + 9, nullptr, 10);
+            if (const size_t at = meta.find("\"blob_bytes\":"); at != std::string::npos)
+                blob = std::strtoull(meta.c_str() + at + 13, nullptr, 10);
+            stride = blob ? blob : f.bytes;
+            if (layers > 0 && stride > 0) n_expert = sec_size / (layers * stride);
+            std::printf("    [the meta] the layers %llu, the blob bytes %llu, the stride %llu, n_expert %llu\n",
+                        (unsigned long long) layers, (unsigned long long) blob, (unsigned long long) stride,
+                        (unsigned long long) n_expert);
+        }
+        if (n_expert == 0) return false;
     }
     out.assign(f.bytes, 0);
     in.clear();
-    in.seekg((std::streamoff) (base + ((uint64_t) layer * n_expert + (uint64_t) e) * f.bytes));
+    const uint64_t at = base + ((uint64_t) layer * n_expert + (uint64_t) e) * (stride ? stride : f.bytes);
+    in.seekg((std::streamoff) at);
     in.read((char*) out.data(), (std::streamsize) f.bytes);
-    return (size_t) in.gcount() == f.bytes;
+    const std::streamsize got = in.gcount();
+    if (got != (std::streamsize) f.bytes)
+        std::printf("    [the read] the base %llu, n_expert %llu, the stride %llu, the offset %llu, wanted %zu B, got %lld\n",
+                    (unsigned long long) base, (unsigned long long) n_expert, (unsigned long long) stride,
+                    (unsigned long long) at, f.bytes, (long long) got);
+    return (size_t) got == f.bytes;
 }
 
 // The Q5_1 min term.  Activations x = d * (q + 0.45) round to q, so each q8_1 block's sum of the ORIGINAL values
@@ -2050,10 +2111,21 @@ int main(int argc, char** argv) {
             failures += check_blob(f, synthetic_blob(f, i), i, "synthetic", gpu());
         }
     } else if (mode == "--experts") {
-        if (argc < 3) { std::fprintf(stderr, "--experts FILE [layer ...]\n"); return 2; }
+        // --experts FILE[@H:FF] [layer ...]: the shape is the pack's own (H:FF), not the file's default.
+        // The 122B's experts are H 3072, FF 1024 - the default H 2560, FF 640 reads a blob of the wrong
+        // size and every comparison is garbage.
+        if (argc < 3) { std::fprintf(stderr, "--experts FILE[@H:FF] [layer ...]\n"); return 2; }
+        int64_t hs = H, fs = FF;
+        std::string file = argv[2];
+        if (const size_t at = file.find('@'); at != std::string::npos) {
+            hs = std::atoll(file.c_str() + at + 1);
+            const size_t colon = file.find(':', at);
+            fs = colon == std::string::npos ? 0 : std::atoll(file.c_str() + colon + 1);
+            file = file.substr(0, at);
+        }
         cpu::NativeFmt f;
         std::string err;
-        if (!cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, H, FF, f, err)) {
+        if (!cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, hs, fs, f, err)) {
             std::printf("%s\n", err.c_str());
             return 1;
         }
@@ -2079,12 +2151,20 @@ int main(int argc, char** argv) {
         if (layers.empty()) layers = {0, 1, 2, 3, 20, 47};
         for (int l : layers) {
             std::vector<uint8_t> blob;
-            if (!read_pack_expert(argv[2], l, E, f, blob)) {
-                std::printf("layer %d: cannot read expert %d from %s\n", l, E, argv[2]);
+            if (l == layers.front()) {
+                std::printf("  the pack's experts: the format's bytes %zu; the section's bytes %llu\n", f.bytes,
+                            (unsigned long long) pack_expert_section_bytes(file.c_str()));
+            }
+            if (!read_pack_expert(file, l, E, f, blob)) {
+                std::printf("layer %d: cannot read expert %d from %s\n", l, E, file.c_str());
                 ++failures;
                 continue;
             }
             failures += check_nvfp4_cpu(f, blob, l, "layer " + std::to_string(l), gpu());
+            std::printf("  layer %d: %zu B, the shape %lld x %lld, the expert's bytes %zu\n", l, blob.size(),
+                        (long long) hs, (long long) fs, f.bytes);
+            std::printf("    the format: the gu row %zu, the up row %zu, the down row %zu, the tail %zu, the bytes %zu\n",
+                        f.gu_row, f.up_row, f.d_row, f.tail, f.bytes);
         }
     } else if (mode == "--pack-expert") {
         // Real weights from a pack, with the layer's own types from `experts.layout`: `--pack-expert F 11@4096:2048#c10`
