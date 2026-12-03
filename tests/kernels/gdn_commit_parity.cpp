@@ -63,23 +63,13 @@ void reference_rows(const std::vector<float>& h, const std::vector<float>& gate,
         for (int head = 0; head < hv; ++head) {
             const int qh = head % HK;
             const int cq = qh * S, ck = HK * S + qh * S, cv = 2 * HK * S + head * S;
-            // h holds the NORMALISED q and k (the kernel wrote them normalised) and the raw v
+            // h holds the NORMALISED q and k (the decode's kernel wrote them normalised - the commit
+            // uses the k as it stands) and the raw v
             double yq[S], yk[S], yv[S];
             for (int i = 0; i < S; ++i) {
                 yq[i] = (double) h[(size_t) t * C + cq + i];
                 yk[i] = (double) h[(size_t) t * C + ck + i];
                 yv[i] = (double) h[(size_t) t * C + cv + i];
-            }
-            // the q and k are L2-normalised per head (the kernel's rsqrtf(ssq + eps) over the head's 128 dims)
-            double ssq = 0, ssk = 0;
-            for (int i = 0; i < S; ++i) {
-                ssq += yq[i] * yq[i];
-                ssk += yk[i] * yk[i];
-            }
-            const double nq = 1.0 / std::sqrt(ssq + eps), nk = 1.0 / std::sqrt(ssk + eps);
-            for (int i = 0; i < S; ++i) {
-                yq[i] *= nq;
-                yk[i] *= nk;
             }
             const double g = std::exp((double) gate[(size_t) t * hv + head]);
             const double b = (double) beta[(size_t) t * hv + head];
@@ -118,7 +108,7 @@ void run(int n_embd, int h_v, int n_keep, const char* tag) {
 
     // the reference: the state after the last n_keep rows, on top of the state it starts from
     std::vector<double> st(state.begin(), state.begin() + state_n);
-    reference_rows(h, gate, beta, st, hv, C, T - n_keep, T, 1e-6);
+    reference_rows(h, gate, beta, st, hv, C, 0, n_keep, 1e-6);
 
     float* d_state = up(state);
     float* d_h = up(h);
