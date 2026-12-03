@@ -149,6 +149,13 @@ void dump_gdn_state(Model& m, const char* tag, int layer, const float* state, si
                      std::sqrt(ss / (double) n), amax, nz, n);
         std::fclose(fh);
     }
+    if (layer == 0) {   // the values, so the state can be compared with another one
+        const std::string fb = m.o.diag_dump + "/gdnvals." + std::string(tag) + "." + std::to_string(layer) + ".bin";
+        if (FILE* fh = std::fopen(fb.c_str(), "wb")) {
+            std::fwrite(h.data(), sizeof(float), n, fh);
+            std::fclose(fh);
+        }
+    }
 }
 
 void dump_attn_q(Model& m, const char* tag, const float* q, int T, int64_t pos, cudaStream_t s) {
@@ -1136,6 +1143,7 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
     kernels::gdn_conv(hist, b.qkv, L.conv, b.hc, T, s, HV);
     kernels::gdn_recurrence(state, b.hc, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
     chunk_residual(m, L.out, b.yn, VD, T, s);
+
 
     // --diag-dump: the state this layer's chunk leaves (the commit replays the pending rows into it after)
     dump_gdn_state(m, "chk", gi, state, st.gdn_floats, s);
