@@ -1,4 +1,5 @@
 // src/dense/session.cpp - a conversation of the dense stack as a model::ModelSession.
+#include <cstdio>
 #include "basalt/core/device_copy.hpp"
 #include "internal.hpp"
 
@@ -1393,6 +1394,9 @@ private:
     // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
     Result settle(int64_t pos, bool defer = false) {
         if (pos == 0) {   // a new conversation: the running state starts empty
+            // the previous conversation's recurrent-state commit may still be running on the side stream: join it
+            // before the reset, or it lands after the memset and the new conversation starts on the old state
+            if (commit_pending_ && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
             pend_T_ = 0;
             st_.rope_delta = 0;
             st_.tail_cell = -1;
@@ -1400,19 +1404,47 @@ private:
             st_.dctx_from = 0;
             wide_ = false;
             st_.alt_ready = false;
-            st_.state_written = false;
-            if (m_.n_gdn &&
-                cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
-                return fail("clearing the recurrent state failed");
+            // both buffers: a one-row window swaps the live state into gdn_alt, so the reset has to clear the one
+            // that holds it (zeroing only gdn left the previous conversation's recurrent state live)
+            if (m_.n_gdn) {
+                const size_t gdn_bytes = (size_t) m_.n_gdn * st_.gdn_floats * 4;
+                if (cudaMemsetAsync(st_.gdn, 0, gdn_bytes, st_.stream) != cudaSuccess ||
+                    cudaMemsetAsync(st_.gdn_alt, 0, gdn_bytes, st_.stream) != cudaSuccess)
+                    return fail("clearing the recurrent state failed");
+            }
             bool cleared = true;
             if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
                 const core::OnDevice on(dev);
                 ss.alt_ready = false;
-                ss.state_written = false;
-                if (card.n_gdn &&
-                    cudaMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != cudaSuccess)
-                    cleared = false;
+                if (card.n_gdn) {
+                    const size_t gdn_bytes = (size_t) card.n_gdn * ss.gdn_floats * 4;
+                    if (cudaMemsetAsync(ss.gdn, 0, gdn_bytes, ss.stream) != cudaSuccess ||
+                        cudaMemsetAsync(ss.gdn_alt, 0, gdn_bytes, ss.stream) != cudaSuccess)
+                        cleared = false;
+                }
             })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
+            // DIAGNOSTIC (BASALT_DEBUG_CLEAR_KV): zero the K/V cells too, to test whether a request's answer is
+            // read out of cells a previous request left behind
+            if (getenv("BASALT_DEBUG_CLEAR_KV") && m_.n_attn) {
+                const size_t vals = (size_t) m_.g.n_kv * m_.g.head_dim;   // the values of one cell
+                const size_t near = (size_t) resident_cells(m_.o.max_context, m_.o.kv_resident);
+                for (int i = 0; i < m_.n_attn; ++i) {
+                    if (st_.kc[(size_t) i]) {
+                        const size_t bytes = vals * 2 * near;   // the fp16 cache: K and V, halfs
+                        if (cudaMemsetAsync(st_.kc[(size_t) i], 0, bytes, st_.stream) != cudaSuccess) cleared = false;
+                        if (cudaMemsetAsync(st_.vc[(size_t) i], 0, bytes, st_.stream) != cudaSuccess) cleared = false;
+                    }
+                    kernels::KvInt8& q = st_.kq[(size_t) i];
+                    if (q.k) {
+                        const size_t code = kernels::kv_code_bytes(vals * near, m_.o.kv_fp4);
+                        const size_t scale = kernels::kv_scale_bytes(vals * near, m_.o.kv_fp4) / 2;
+                        if (cudaMemsetAsync(q.k, 0, code, st_.stream) != cudaSuccess) cleared = false;
+                        if (cudaMemsetAsync(q.v, 0, code, st_.stream) != cudaSuccess) cleared = false;
+                        if (q.ks) { if (cudaMemsetAsync(q.ks, 0, scale, st_.stream) != cudaSuccess) cleared = false; }
+                        if (q.vs) { if (cudaMemsetAsync(q.vs, 0, scale, st_.stream) != cudaSuccess) cleared = false; }
+                    }
+                }
+            }
             if (!cleared) return fail("clearing the recurrent state failed");
             return {};
         }
@@ -1426,6 +1458,11 @@ private:
         pend_T_ = std::max(pend_T_, 0);
         const int T = pend_T_;
         pend_T_ = 0;
+        if (getenv("BASALT_DEBUG_COMMIT")) {
+            std::fprintf(stderr, "settle: pos %lld, the pending window's pos %lld -> n %lld rows (the window's T %d)\n",
+                         (long long) pos, (long long)(pos - n), (long long) n, T);
+            std::fflush(stderr);
+        }
         if (n < 0 || n > T) return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
         wide_ = n >= std::max(2, m_.w.dflash.block - 2);
         // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
@@ -1504,7 +1541,7 @@ private:
 
     bool lp_buffers(std::string& err) {
         if (lp_buf_) return true;
-        const size_t f = kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab) + (size_t) kWindow * (kernels::kLogprobStride + 1);
+        const size_t f = kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab) + (size_t) kWindow *;
         void* v = nullptr;
         if (cudaMalloc(&v, f * sizeof(float)) != cudaSuccess) { err = "out of device memory for logprobs"; return false; }
         owned_.emplace_back(v);

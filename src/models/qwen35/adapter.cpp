@@ -84,7 +84,7 @@ bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
 
 // The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
 dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision, const std::string& kv,
-                           int64_t kv_resident, bool prefer_mtp = false) {
+                           int64_t kv_resident, bool prefer_mtp = false, const std::string& diag_dump = std::string()) {
     const auto has = [&](const char* name) {
         for (const TensorInfo& t : gg.tensors())
             if (t.name == name) return true;
@@ -103,6 +103,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
+    o.diag_dump = diag_dump;
     o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
     return o;
 }
@@ -224,10 +225,14 @@ private:
         for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
+<<<<<<< HEAD
                                        req.diag_mtp_drafter);
         // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
         // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
         o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
+=======
+                                       req.diag_mtp_drafter, req.diag_dump);
+>>>>>>> b0a69cd7 (diagnostics: the decode row's hidden state, per layer, and the token ids it embeds)
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";

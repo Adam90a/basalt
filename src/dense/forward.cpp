@@ -297,6 +297,16 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
+    {   // DIAGNOSTIC: the window's position base (pos) and its cell base (b.pos0) must agree, or the rows are
+        // written to one cell range while their positions point at another: the content shifts by the
+        // difference (the first row furthest, a special at the tail not at all).
+        int32_t c0h = -1;
+        cudaMemcpy(&c0h, b.pos0, sizeof c0h, cudaMemcpyDeviceToHost);
+        if (getenv("BASALT_DEBUG_CELL_BASE")) {
+            basalt::log::info("basalt", "prompt KV: the positions start at %lld, the cells at %d (T=%d)",
+                              (long long) pos, (int) c0h, (int) T);
+        }
+    }
     const int32_t* cells = pos0_dev ? pos0_dev : b.pos0;   // the window's own cell base (the drafter's is its own)
     const int32_t* wpos = pos_dev ? pos_dev : b.pos;       // and its own positions (the drafter's are its own)
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, wpos, T, g.n_head, g.n_kv, b.qo, kc, vc,
@@ -601,6 +611,13 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     gemm(m, L.v, b.v, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, nullptr, q8, far_kv);
+    if (getenv("BASALT_DEBUG_CELL_BASE")) {
+        // the prompt path's rows: the positions they carry (b.pos) and the cell they are written to (pos)
+        int32_t p0 = -1;
+        cudaMemcpy(&p0, b.pos, sizeof p0, cudaMemcpyDeviceToHost);
+        basalt::log::info("basalt", "prompt chunk: the rows' positions start at %d, the cells at %lld (T=%d)",
+                          (int) p0, (long long) pos, (int) T);
+    }
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
@@ -818,7 +835,53 @@ void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t 
 
 // The window's work on the device, all of it from device inputs (tokens, positions, rows, first cell), so it can be
 // captured once per row count and replayed at any position.
-void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr) {
+// The window's rows (the decode's) after one layer: the residual, so the decode row can be compared
+// with the prompt's rows layer by layer.
+void dump_window_layer(Model& m, int layer, int T, int64_t pos, cudaStream_t s) {
+    const int H = m.g.n_embd;
+    // the window's token ids: what the decode embedded.  A wrong id here is a wrong embedding.
+    if (layer == 0) {
+        std::vector<int32_t> tk((size_t) T);
+        cudaMemcpy(tk.data(), m.ws.tok, tk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t) {
+            const std::string tp = m.o.diag_dump + "/t." + std::to_string(pos + t) + ".txt";
+            if (FILE* f = std::fopen(tp.c_str(), "wb")) {
+                std::fprintf(f, "%d\n", (int) tk[(size_t) t]);
+                std::fclose(f);
+            }
+        }
+    }
+    std::vector<uint16_t> xb((size_t) T * H);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(xb.data(), m.ws.x, xb.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        const std::string path = m.o.diag_dump + "/w." + std::to_string(pos + t) + "." +
+                                 std::to_string(layer) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(xb.data() + (size_t) t * H, sizeof(uint16_t), H, f);
+            std::fclose(f);
+        }
+    }
+}
+
+// The window's rows (the decode's): the residual the head reads, written AFTER the window's
+// launch and OUTSIDE any graph capture (a host readback inside a capture makes the capture fail).
+void dump_window_rows(Model& m, int T, int64_t pos, cudaStream_t s) {
+    if (m.o.diag_dump.empty()) return;
+    const int H = m.g.n_embd;
+    std::vector<uint16_t> xb((size_t) T * H);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(xb.data(), m.ws.x, xb.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        const std::string path = m.o.diag_dump + "/w." + std::to_string(pos + t) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(xb.data() + (size_t) t * H, sizeof(uint16_t), H, f);
+            std::fclose(f);
+        }
+    }
+}
+
+void window_body(Model& m, SessionState& st, int T, int64_t pos) {
     const Geometry& g = m.g;
     const Weights& w = m.wd;
     WindowScratch& b = m.ws;
@@ -836,6 +899,10 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
                      tree ? tree->mask : nullptr);
         }
         win_ffn(m, L, T, s);
+        // --diag-dump: the window's rows after each layer, so the decode row can be compared with the
+        // prompt's rows layer by layer.  A tiered model's window is launched, never captured, so a
+        // host readback here is safe (a capture would fail on the sync).
+        if (!m.o.diag_dump.empty()) dump_window_layer(m, il, T, pos, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
@@ -877,6 +944,17 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
     // the card to idle) while a wait holds the card.
     const bool split = m.hand != nullptr;
+<<<<<<< HEAD
+=======
+    // A tier's window reads its picks back to the host (the CPU pool computes the experts the card does not hold),
+    // and a host readback cannot be captured: the capture fails on the sync and the error surfaces later, at an
+    // unrelated kernel.  So a tiered model's window is launched, not captured.
+    if (m.tier) {
+        window_body(m, st, T, pos);
+        dump_window_rows(m, T, pos, s);
+        return cuda_ok("dense window", err);
+    }
+>>>>>>> b0a69cd7 (diagnostics: the decode row's hidden state, per layer, and the token ids it embeds)
     if (!split) {
         window_body(m, st, T, pos, tree);
         if (!cuda_ok("dense window", err)) return false;
@@ -1139,6 +1217,29 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
     if (st.mtp_kc != nullptr) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
 
+// --diag-dump: one file per (layer, row) with that row's hidden state, so two prompt lengths can be
+// compared row by row.  A causal layer's row i does not depend on the rows after it, so the SAME
+// prompt's first i rows must produce the same hidden states whether the prompt was i+1 rows long or
+// longer.  That is the self-consistency a prompt-length-dependent fault breaks.
+void dump_layer(Model& m, int layer, int T, int64_t pos, cudaStream_t s) {
+    const int H = m.g.n_embd;
+    const uint16_t* x = residual(m.cs);
+    // the residual is BF16, so the dump converts it to FP32 the same way the next layer reads it
+    std::vector<uint16_t> xb((size_t) T * H);
+    std::vector<float> h((size_t) T * H);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(xb.data(), x, xb.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    for (size_t i = 0; i < xb.size(); ++i) h[i] = basalt::kernels::f32_from_f16(xb[i]);
+    for (int t = 0; t < T; ++t) {
+        const std::string path = m.o.diag_dump + "/l." + std::to_string(layer) + "." +
+                                 std::to_string(pos + t) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(h.data() + (size_t) t * H, sizeof(float), H, f);
+            std::fclose(f);
+        }
+    }
+}
+
 void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last) {
     const Geometry& g = m.g;
     const Weights& w = m.w;
@@ -1177,6 +1278,11 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         chunk_ffn(m, L, T, s);
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
+        // --diag-dump: each layer's output rows, so a prompt's rows can be compared across two prompt
+        // lengths.  A causal layer's row i must be the SAME whether the prompt had i+1 rows or more:
+        // that self-consistency is what a prompt-length-dependent fault breaks, and it needs no
+        // reference model.
+        if (!m.o.diag_dump.empty()) dump_layer(m, il, T, pos, s);
     }
 }
 
