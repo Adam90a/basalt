@@ -84,7 +84,8 @@ bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
 
 // The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
 dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision, const std::string& kv,
-                           int64_t kv_resident, bool prefer_mtp = false, const std::string& diag_dump = std::string()) {
+                           int64_t kv_resident, bool prefer_mtp = false, const std::string& diag_dump = std::string(),
+                           bool diag_tier_frozen = false) {
     const auto has = [&](const char* name) {
         for (const TensorInfo& t : gg.tensors())
             if (t.name == name) return true;
@@ -104,11 +105,12 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
     o.diag_dump = diag_dump;
+    o.diag_tier_frozen = diag_tier_frozen;
     o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
     return o;
 }
 
-// What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: what that device has
+// What a split divides from the pack's bytes per layer, with each card's room: what that device has
 // free now, less the reserve on the main card and a margin on every card.
 model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
                            const std::vector<int>& devices, int reserve_mib) {
@@ -225,14 +227,10 @@ private:
         for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
-<<<<<<< HEAD
-                                       req.diag_mtp_drafter);
-        // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
-        // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
-        o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
-=======
                                        req.diag_mtp_drafter, req.diag_dump);
->>>>>>> b0a69cd7 (diagnostics: the decode row's hidden state, per layer, and the token ids it embeds)
+=======
+                                       req.diag_mtp_drafter, req.diag_dump, req.diag_tier_frozen);
+>>>>>>> ba64db05
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
@@ -445,11 +443,11 @@ private:
                   model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --max-running";
             return false;
         }
-        if (dense::resident_cells(o.max_context, o.kv_resident) < o.max_context) {   // the stage copies cells between the cards' caches
+        if < o.max_context) {   // the stage copies cells between the cards' caches
             err = "gpu-mode peer: " + req.gpus.cards[1].label + " would read nothing: K/V streaming (--kv-resident) keeps part of the cache in RAM";
             return false;
         }
-        if (dense::prompt_split_main_bytes(g, dense::BlockDrafter{}, o.max_context) == 0) {
+        if == 0) {
             err = "gpu-mode peer: " + req.gpus.cards[1].label + " would read nothing: a context of " + std::to_string((long long) o.max_context) +
                   " holds no prompt that a second card would read; raise --max-context";
             return false;
@@ -534,7 +532,7 @@ private:
 
     // The stage's memory beside its weights' block, before the sessions; when it does not fit, the mode is refused.
     bool plan_stage_memory(const dense::Weights& sw, std::string& err) {
-        if (dense::plan_prompt_split(*model_, stage_.device, stage_.lo, sw, err)) return true;
+        if) return true;
         err = "gpu-mode peer: " + err;
         return false;
     }

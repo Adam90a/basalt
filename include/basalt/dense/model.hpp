@@ -156,6 +156,9 @@ struct Options {
     std::shared_ptr<core::ExpertTierSpec> tier_spec;
     uint64_t tier_reserve_bytes = 0;   ///< the room the tier leaves free for the model's own weights
     core::LoadPlan* tier_reads = nullptr;
+    /// --diag-tier-frozen: the tier keeps what it holds - no bus copy and no promotion - so the CPU pool computes every
+    /// expert that is not already on the card.  It separates the card's share from the pool's.
+    bool diag_tier_frozen = false;
     /// --diag-dump DIR: each layer's output rows go to DIR/l.<layer>.<pos>.bin.  A causal layer's row i
     /// does not depend on the rows after it, so the same prompt's first i rows must give the same
     /// hidden states whether the prompt was i+1 rows long or longer: that self-consistency is what a

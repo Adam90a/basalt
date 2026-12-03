@@ -93,7 +93,7 @@ int64_t widest_input(const Geometry& g) {
 }
 // a window's activation buffers for the widest input: the window gemm's bf16 rows, MMQ's q8_1 rows
 size_t act_slot(const Geometry& g) {
-    return (kernels::wgemm::act_bytes(widest_input(g)) * (kBatch / kernels::wgemm::kRows) + 255) / 256 * 256;
+    return) * (kBatch / kernels::wgemm::kRows) + 255) / 256 * 256;
 }
 size_t q8_slot(const Geometry& g) { return (prefill::mmq::q8_bytes(kBatch, widest_input(g)) + 255) / 256 * 256; }
 
@@ -242,7 +242,7 @@ bool decode_drafter(Model& m, std::string& err) {
     for (BlockDrafter::Layer& D : bd.layers) {
         for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && to_fp4(*l);
         for (Linear* l : {&D.conv_a, &D.conv_f}) ok = ok && in_place(*l);
-        if (kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
+        if && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
             // k and v as NVFP4 copies (prompt chunks read their blocks), so q, k and v stay one call
             for (Linear* l : {&D.k, &D.v}) {
                 void* p = nullptr;
@@ -337,9 +337,9 @@ namespace {
 // E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
     const uint64_t hd = (uint64_t) g.head_dim;
-    if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
+    if (kv == 3) return (uint64_t) g.n_kv * + kernels::kv8_value_bytes(hd));
     return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
-                   : (uint64_t) g.n_kv * (kernels::kv_code_bytes(hd, kv == 2) + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
+                   : (uint64_t) g.n_kv * + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
 }
 }  // namespace
 
@@ -806,6 +806,36 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->g = g;
     m->w = w;
     m->o = o;
+<<<<<<< HEAD
+=======
+    // The routed experts' tier, when the adapter found they do not fit on the card.  It opens HERE, in the plan phase:
+    // the tier queues its experts' reads in the load plan, and the plan is executed once, after the plan phase (the
+    // start's one pass over the pack).  A tier opened after that pass would queue its reads into a plan that has
+    // already run, and its RAM tier would stay empty -- the pool would then compute every expert from zeroes.
+    if (o.tier_spec) {
+        m->tier_spec = std::make_shared<core::ExpertTierSpec>(*o.tier_spec);
+        // --diag-tier-frozen: the tier keeps what it holds, so the CPU pool computes every expert that is not already on
+        // the card.  It separates the card's share from the pool's.
+        if (o.diag_tier_frozen) m->tier_spec->diag_tier_frozen = true;
+        m->tier_reads = o.tier_reads;
+        if (o.tier_reads == nullptr) {
+            err = o.arch + ": the expert tier opens only while the model starts";
+            return nullptr;
+        }
+        auto t = std::make_shared<core::ExpertTier>(*m->tier_spec);
+        core::ExpertTier::Reserve r;
+        // The tier's homes sit on the card for the whole start, so they leave the engine's own rooms free: the model's
+        // own weights (the adapter's plan places them after this), the prompt workspaces, the decode windows and the
+        // kernel modules the first token still has to load.
+        const uint64_t prompt_rooms = prompt_rooms_bytes(g, o.max_context);
+        r.copies = o.tier_reserve_bytes + prompt_rooms + kTierModuleRoom;
+        r.homes = r.copies;
+        r.beside_homes = prompt_rooms;
+        r.modules = kTierModuleRoom;
+        if (!t->open(r, nullptr, *o.tier_reads, err)) return nullptr;
+        m->tier = std::move(t);
+    }
+>>>>>>> ba64db05
     if (const std::string e = g.check(); !e.empty()) {
         err = o.arch + ": " + e;
         return nullptr;
