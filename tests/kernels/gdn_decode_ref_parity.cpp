@@ -171,7 +171,9 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     if (std::getenv("GDN_DEBUG_ARGS"))
         std::printf("    [the gates' arguments] n_tok %d, gates %p, supported %d, h_v %d, h_k %d, n_embd %d\n", T,
                     (void*) d_gates, (int) kg::dec_gdn_rec_supported(a.n_embd), a.h_v, a.h_k, a.n_embd);
-    // (the gates kernel is called AFTER the recurrence, in the experiment)
+    // the gates: the kernel's own gates kernel writes the alpha/beta rows the recurrence reads
+    // (the alpha at [t * h_v + gh], the beta at [(n_tok + t) * h_v + gh])
+    kg::dec_gdn_gates(a, T, d_gates, nullptr);
     {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) std::printf("    [cuda] the gates launch: %s\n", cudaGetErrorString(e));
@@ -216,24 +218,35 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     // each other.  They disagreed because they are different code paths, not because either was wrong:
     // dec_gdn_gates matches the formula (a standalone probe confirms it to 8 digits).
     kg::DecRecArgs ga = a;
-    ga.o = d_y;                         // the split path writes the raw output here (a.o is required)
-    ga.gate = d_gate;                   // where the recurrence writes ITS copy of the gates
-    ga.beta = d_beta;
-    kg::SegRow row{};
-    row.gdn = d_state;                  // the segment's own state
-    row.row0 = 0;
-    row.j = 0;
-    row.n = T;
-    row.n_keep = T;
-    row.slot = 0;
-    row.pos = 0;
-    kg::SegRow* d_row = up(std::vector<kg::SegRow>{row});
-    kg::dec_gdn_rec_seg_split(ga, d_row, 0, 1, T, T, nullptr, nullptr, 0, 0, d_gates);
+    ga.o = d_y;                         // the raw output
+    ga.gate = d_gate;                   // where the recurrence writes the alpha
+    ga.beta = d_beta;                   // and the beta
+
+    // The recurrence, TWICE - once per path, because the two write different things:
+    //   the PLAIN path (dec_gdn_rec) computes its own gates and WRITES the state and the conv history;
+    //   the SPLIT path (dec_gdn_rec_split) writes the raw output to a.o and then the norm kernel writes
+    //     a.y - it compiles the state commit out (`if constexpr (!SPLIT)`, gdn_window.cu:373), because the
+    //     serve path commits the state later, in gdn_commit_layers, once the acceptance is known.
+    // The reference's output is the RAW one (before the gated RMS norm), so the split path's a.o is what
+    // it is compared with.
+    kg::dec_gdn_rec(ga, T, nullptr);
+    {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) std::printf("    [cuda] the plain recurrence: %s\n", cudaGetErrorString(e));
+    }
+    {
+        // the split path: the raw output (a.o), then the norm (a.y)
+        kg::DecRecArgs sa = ga;
+        sa.o = d_o;
+        kg::dec_gdn_rec_split(sa, T, nullptr);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) std::printf("    [cuda] the split recurrence: %s\n", cudaGetErrorString(e));
+    }
     {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) std::printf("    [cuda] the recurrence launch: %s\n", cudaGetErrorString(e));
     }
-    const auto got = down(d_y, y.size());
+    const auto got = down(d_o, obuf.size());
     {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) std::printf("    [cuda] after the recurrence: %s\n", cudaGetErrorString(e));
