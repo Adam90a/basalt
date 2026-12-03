@@ -1343,6 +1343,10 @@ set_tests_properties(kv_int8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 add_executable(kv_decode_join_parity tests/kernels/kv_decode_join_parity.cpp)
 target_link_libraries(kv_decode_join_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_decode_join_parity COMMAND kv_decode_join_parity)
+
+add_executable(gqa_decode_segs_parity tests/kernels/gqa_decode_segs_parity.cpp)
+target_link_libraries(gqa_decode_segs_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gqa_decode_segs_parity COMMAND gqa_decode_segs_parity)
 set_tests_properties(kv_decode_join_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 # the DECODE's GDN against a float64 reference, at the 122B's geometry (NJ = 12, 64 value heads) and
 # the 35B's (NJ = 8, 32 value heads) - the decode path had no parity test at all
