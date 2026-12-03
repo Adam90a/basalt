@@ -170,11 +170,6 @@ void run(int n_embd, int h_v, int T, const char* tag) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) std::printf("    [cuda] the gates launch: %s\n", cudaGetErrorString(e));
     }
-<<<<<<< HEAD
-    // the gates, read NOW: the recurrence below writes into the same buffer (the engine's a.gate and
-    // a.beta are the commit's rows; in this test they were the same rows, so the recurrence overwrote
-    // the gates it had just read - which is why this test reported the alpha and beta as garbage).
-=======
     const auto gates_out = down(d_gates, gates.size());
     {
         const cudaError_t e = cudaGetLastError();
@@ -219,7 +214,9 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     std::vector<double> want((size_t) T * hv * S, 0.0);
     std::vector<double> raw((size_t) T * C);
     std::vector<double> conv_ref((size_t) T * C, 0.0);   // the reference's SiLU'd conv output, per channel
+<<<<<<< HEAD
     std::vector<double> conv_sum((size_t) T * C, 0.0);   // and the pre-SiLU sum
+=======
     for (size_t i = 0; i < raw.size(); ++i) raw[i] = (double) qkv[i];
 
     for (int t = 0; t < T; ++t) {
@@ -240,13 +237,9 @@ void run(int n_embd, int h_v, int T, const char* tag) {
                                   &conv_w[(size_t) (ck + i) * 4]);
                 yv[i] = conv_silu(hist_at(cv + i, 0), hist_at(cv + i, 1), hist_at(cv + i, 2), xv,
                                   &conv_w[(size_t) (cv + i) * 4]);
-
-                conv_sum[(size_t) t * C + cq + i] =
-                    conv_sum_of(hist_at(cq + i, 0), hist_at(cq + i, 1), hist_at(cq + i, 2), xq, &conv_w[(size_t) (cq + i) * 4]);
-                conv_sum[(size_t) t * C + ck + i] =
-                    conv_sum_of(hist_at(ck + i, 0), hist_at(ck + i, 1), hist_at(ck + i, 2), xk, &conv_w[(size_t) (ck + i) * 4]);
-                conv_sum[(size_t) t * C + cv + i] =
-                    conv_sum_of(hist_at(cv + i, 0), hist_at(cv + i, 1), hist_at(cv + i, 2), xv, &conv_w[(size_t) (cv + i) * 4]);
+                conv_ref[(size_t) t * C + cq + i] = yq[i];
+                conv_ref[(size_t) t * C + ck + i] = yk[i];
+                conv_ref[(size_t) t * C + cv + i] = yv[i];
             }
             // The kernel normalises q and k PER 32-DIM TILE (the MMA tile it works in), NOT per head:
             // `yq[t] *= rsqrtf(ssq + a.eps)` with ssq the TILE's sum (gdn_window.cu).  The prompt's
@@ -309,13 +302,8 @@ void run(int n_embd, int h_v, int T, const char* tag) {
     // ---- the stages, one at a time: which one diverges tells us where the reference is wrong
     {
         const auto h_k = down(d_h, (size_t) T * C);
-        double cmax = 0, csum = 0, csum_silu = 0;
-        for (size_t i = 0; i < conv_ref.size(); ++i) {
-            cmax = std::max(cmax, std::fabs(conv_ref[i] - (double) h_k[i]));
-            csum = std::max(csum, std::fabs(conv_sum[i] - (double) h_k[i]));
-            const double silu = conv_sum[i] / (1.0 + std::exp(-conv_sum[i]));
-            csum_silu = std::max(csum_silu, std::fabs(silu - (double) h_k[i]));
-        }
+        double cmax = 0;
+        for (size_t i = 0; i < conv_ref.size(); ++i) cmax = std::max(cmax, std::fabs(conv_ref[i] - (double) h_k[i]));
         const auto g_k = down(d_gate, (size_t) T * hv);
         const auto b_k = down(d_beta, (size_t) T * hv);
         const auto g_ref = down(d_gates, (size_t) 2 * T * hv);
@@ -330,20 +318,7 @@ void run(int n_embd, int h_v, int T, const char* tag) {
         for (int ch = 0; ch < C; ++ch)
             for (int j = 0; j < 3; ++j)
                 hmax = std::max(hmax, std::fabs((double) hist_k[(size_t) ch * 3 + j] - hist[(size_t) ch * 3 + j]));
-        std::printf("    [the stages] the conv %.4g (the pre-SiLU sum %.4g, its SiLU %.4g) | the alpha %.4g | the beta %.4g | the history %.4g\n",
-                    cmax, csum, csum_silu, gmax, bmax, hmax);
-            // the mapping hunt: for the kernel's channels 0 and 1, which reference channel do they match?
-        for (int kc = 0; kc < 2; ++kc) {
-            const double kv = (double) h_k[kc];
-            int best = -1;
-            double bd = 1e30;
-            for (size_t r = 0; r < conv_ref.size(); ++r) {
-                const double d = std::fabs(conv_ref[r] - kv);
-                if (d < bd) { bd = d; best = (int) r; }
-            }
-            std::printf("    [the mapping] the kernel's channel %d (%.6f) matches the reference's channel %d (%.6f), off by %.3e\n",
-                        kc, kv, best, best >= 0 ? conv_ref[best] : 0.0, bd);
-        }
+        std::printf("    [the stages] the conv %.4g | the alpha %.4g | the beta %.4g | the history %.4g\n", cmax, gmax, bmax, hmax);
     }
 
     double amax = 0;
