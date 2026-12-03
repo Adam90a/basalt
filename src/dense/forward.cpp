@@ -128,6 +128,29 @@ void dump_kv_cells(Model& m, const char* tag, int idx, const kernels::KvInt8& q8
     }
 }
 
+
+// --diag-dump: the GDN's state for a layer, so the state the PROMPT leaves behind can be compared with
+// the state the DECODE starts from.  The commit (gdn_commit_layers) runs between the two.
+void dump_gdn_state(Model& m, const char* tag, int layer, const float* state, size_t n, cudaStream_t s) {
+    if (m.o.diag_dump.empty() || !state) return;
+    std::vector<float> h(n);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(h.data(), state, n * sizeof(float), cudaMemcpyDeviceToHost);
+    double ss = 0, amax = 0;
+    size_t nz = 0;
+    for (size_t i = 0; i < n; ++i) {
+        ss += (double) h[i] * (double) h[i];
+        amax = std::max(amax, std::fabs((double) h[i]));
+        if (h[i] != 0.0f) ++nz;
+    }
+    const std::string f = m.o.diag_dump + "/gdnstate." + std::string(tag) + "." + std::to_string(layer) + ".txt";
+    if (FILE* fh = std::fopen(f.c_str(), "w")) {
+        std::fprintf(fh, "the layer %d: the state's rms %.6g, the max %.6g, the non-zero %zu of %zu\n", layer,
+                     std::sqrt(ss / (double) n), amax, nz, n);
+        std::fclose(fh);
+    }
+}
+
 void dump_attn_q(Model& m, const char* tag, const float* q, int T, int64_t pos, cudaStream_t s) {
     if (m.o.diag_dump.empty()) return;
     const int AQ = m.g.n_head * m.g.head_dim;
@@ -500,6 +523,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.state = st.gdn + (size_t) gi * st.gdn_floats;
+    dump_gdn_state(m, "win", gi, a.state, st.gdn_floats, s);
     a.qkv = qkv;
     a.h = b.rec_h + (size_t) gi * kBatch * C;
     a.gate = b.rec_gate + (size_t) gi * kBatch * g.gdn_v_heads;
@@ -1066,12 +1090,14 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
 }
 
 void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
+    // --diag-dump: the state the prompt leaves for this layer
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, VD = g.value_width(), HV = g.gdn_v_heads;
     float* state = st.gdn + (size_t) gi * st.gdn_floats;
     float* hist = state + (size_t) g.gdn_state * HV * g.gdn_state;
     const bool f8 = all_f8({&L.qkv, &L.z, &L.out}), nvfp4 = all_nvfp4({&L.qkv, &L.z, &L.out});
+    // --diag-dump: the state this layer's chunk starts from (the prompt's carry-over)
     if (f8 || nvfp4) {
         // the norm in the quantizer (the normed rows kept for a/b, BF16), the qkv and z products BF16 out (F8: one product),
         // the conv and the recurrence on BF16 rows, the closing norm straight to E4M3 for an F8 out, else to BF16 rows with
@@ -1109,6 +1135,8 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
     kernels::gdn_conv(hist, b.qkv, L.conv, b.hc, T, s, HV);
     kernels::gdn_recurrence(state, b.hc, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
     chunk_residual(m, L.out, b.yn, VD, T, s);
+    dump_gdn_state(m, "chk", gi, state, st.gdn_floats, s);
+
 }
 
 
