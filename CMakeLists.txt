@@ -1350,6 +1350,10 @@ basalt_gpu_test(NAME gqa_decode_segs_parity COMMAND gqa_decode_segs_parity)
 set_tests_properties(kv_decode_join_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 # the DECODE's GDN against a float64 reference, at the 122B's geometry (NJ = 12, 64 value heads) and
 # the 35B's (NJ = 8, 32 value heads) - the decode path had no parity test at all
+add_executable(gdn_commit_parity tests/kernels/gdn_commit_parity.cpp)
+target_link_libraries(gdn_commit_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_commit_parity COMMAND gdn_commit_parity)
+
 add_executable(gdn_decode_ref_parity tests/kernels/gdn_decode_ref_parity.cpp)
 target_link_libraries(gdn_decode_ref_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_decode_ref_parity COMMAND gdn_decode_ref_parity)
