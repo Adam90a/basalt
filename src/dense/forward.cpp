@@ -1097,7 +1097,6 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
     float* state = st.gdn + (size_t) gi * st.gdn_floats;
     float* hist = state + (size_t) g.gdn_state * HV * g.gdn_state;
     const bool f8 = all_f8({&L.qkv, &L.z, &L.out}), nvfp4 = all_nvfp4({&L.qkv, &L.z, &L.out});
-    // --diag-dump: the state this layer's chunk starts from (the prompt's carry-over)
     if (f8 || nvfp4) {
         // the norm in the quantizer (the normed rows kept for a/b, BF16), the qkv and z products BF16 out (F8: one product),
         // the conv and the recurrence on BF16 rows, the closing norm straight to E4M3 for an F8 out, else to BF16 rows with
@@ -1135,8 +1134,9 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
     kernels::gdn_conv(hist, b.qkv, L.conv, b.hc, T, s, HV);
     kernels::gdn_recurrence(state, b.hc, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
     chunk_residual(m, L.out, b.yn, VD, T, s);
-    dump_gdn_state(m, "chk", gi, state, st.gdn_floats, s);
 
+    // --diag-dump: the state this layer's chunk leaves (the commit replays the pending rows into it after)
+    dump_gdn_state(m, "chk", gi, state, st.gdn_floats, s);
 }
 
 
