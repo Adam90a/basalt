@@ -476,8 +476,6 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
         return L.router != nullptr;
     }
 
-<<<<<<< HEAD
-=======
     // Whether the routed experts fit on the card in one allocation.  The dense weights, the KV cache and the session's
     // scratch take their share first, so this asks the driver what is left and leaves the tier's own reserve.
     bool experts_fit(const dense::Geometry& g, uint64_t bytes, bool force_tier) const {
@@ -806,7 +804,6 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
->>>>>>> 59621b65 (the qwen35moe tier: a miss earns a card slot, instead of every miss claiming one)
     std::unique_ptr<core::ExpertTierSpec> tier_spec_;   // the tier's spec, when the experts do not fit on the card
     int pack_fd_ = -1;          // the pack, held open for the tier's reads through the load plan
     core::LoadPlan plan_;                // the model's reads, for the start's one pass

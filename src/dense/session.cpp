@@ -767,7 +767,13 @@ protected:
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
     // a layer split's forward runs its two cards' graphs itself (forward_batch)
-    bool batch_captured() const override { return !m_.split; }
+    //
+    // A tier's batch window places the experts on the host (the CPU pool computes the ones the card does not
+    // hold), so the batch forward reads back to the host and syncs: a graph capture fails on that sync, and the
+    // error surfaces later at an unrelated kernel.  So a tiered model's batch runs directly, like the window
+    // path's (launch_window's `if (m.tier)` branch).  Without a tier there is no host round trip and the batch
+    // is captured as usual.
+    bool batch_captured() const override { return !m_.split && !m_.tier; }
 
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) {
@@ -844,7 +850,14 @@ protected:
         std::vector<int32_t> pos3;
         batch_pack(v, segs, pos3);
         if (m_.split) return forward_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data(), err);
+        m_.tier_failed = false;   // this pass's own verdict (a failure in an earlier one is that one's)
         batch_body(m_, segs.data(), v.n);
+        // A tier failure inside the batch leaves the rows without the experts they owed, so the batch is an
+        // error, not an answer.  The tier's own text says what failed.
+        if (m_.tier_failed) {
+            err = "the expert tier failed: " + m_.tier_err;
+            return false;
+        }
         return true;
     }
 

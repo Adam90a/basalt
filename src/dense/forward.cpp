@@ -330,10 +330,265 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
-// join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
-// (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
-// `shared_ready`: the event the shared expert's output is complete at (made on another stream).
-void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
+// join the BF16 residual.  `shared_ready`: the event the shared expert's output is complete at (made on another stream).
+// The routed experts of one layer, with a tier: the experts are addressed one by one (the VRAM tier's copies, the ones
+// the bus copied in, and the ones the host pool computes), the router's picks cross to the host so the pool can read the
+// activation there, and the card's rows and the pool's rows are summed into the residual.
+//
+// The card's share runs the same grouped FP4 products as the flat path, with the layer's experts addressed through the
+// tier's per-expert pointers.  The pool's share runs on the CPU while the card's runs, and the two are summed where the
+// flat path sums the experts' rows.
+void moe_apply_tier(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s,
+                    cudaEvent_t shared_ready) {
+    const Geometry& g = m.g;
+    MoeScratch& ms = m.moe;
+    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
+    core::ExpertTier* tier = m.tier.get();
+    // the layer's expert number in the tier's own numbering (the tier covers the routed-expert layers)
+    const int tl = m.tier_layer_base + m.tier_layer_of(L);
+    for (int t0 = 0; t0 < T; t0 += m.moe_tile) {
+        const int n = std::min(m.moe_tile, T - t0);
+        const float* x = xn + (size_t) t0 * H;
+        if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);
+        else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
+        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
+        // The tier takes its ids on the host, and the pool reads the activation there, so the picks and the rows cross
+        // once per layer.  The pinned staging block holds both.
+        // The tier's staging block is sized for the WIDEST tile this model can run, not for the tile that happens
+        // to arrive first: the decode window runs a tile of a few rows and the prompt chunk one of many more, so a
+        // block sized for the first call would be overrun by the second.  The tile's row count is bounded by the
+        // model's own moe_tile (the scratch holds a tile's worth), so the block is sized once for that.
+        const size_t max_rows = (size_t) m.moe_tile;
+        const size_t ids_bytes = (size_t) n * K * sizeof(int32_t);
+        const size_t act_bytes = (size_t) n * H * sizeof(float);
+        const size_t wgt_bytes = (size_t) n * K * sizeof(float);
+        uint8_t* stage = m.tier_stage;
+        if (stage == nullptr) {
+            // three regions: the picks' ids, the tile's activation rows, and the picks' weights.  They are separate
+            // because the pool reads the activation while the weights come back from the card.  The block is sized
+            // for the widest tile (max_rows rows), so a later, wider tile still fits.
+            const size_t max_ids = max_rows * K * sizeof(int32_t);
+            const size_t max_act = max_rows * H * sizeof(float);
+            const size_t max_wgt = max_rows * K * sizeof(float);
+            if (cudaHostAlloc(&stage, max_ids + max_act + max_wgt, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                m.tier_err = "the tier's staging block could not be allocated";
+                return;
+            }
+            m.tier_stage = stage;
+            m.tier_stage_bytes = max_ids + max_act + max_wgt;
+        }
+        // The three regions are laid out at the block's own offsets, so the weights' region does not move when the
+        // tile's row count changes (the block is sized for the widest tile, but each call lays out its own rows).
+        const size_t stage_ids_off = 0;
+        const size_t stage_act_off = max_rows * K * sizeof(int32_t);
+        const size_t stage_wgt_off = stage_act_off + max_rows * H * sizeof(float);
+        if (cudaMemcpyAsync(stage + stage_ids_off, ms.idx, ids_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return;
+        if (cudaMemcpyAsync(stage + stage_act_off, x, act_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return;
+        if (cudaStreamSynchronize(s) != cudaSuccess) return;
+        const int32_t* h_ids = reinterpret_cast<const int32_t*>(stage + stage_ids_off);
+        const float* h_act = reinterpret_cast<const float*>(stage + stage_act_off);
+        // The distinct picks of the tile, and which of its rows each one covers.  The tier's arrays are fixed: the
+        // lookup holds kMaxK distinct experts and each one's Use holds kMaxWindow rows.  A tile wider than that would
+        // overrun both, so the tile is sized to fit (internal.hpp's moe_tile_rows) and the counts are checked here.
+        int32_t uniq[core::ExpertTier::kMaxK];
+        core::ExpertTier::Use use[core::ExpertTier::kMaxK];
+        int nu = 0;
+        for (int t = 0; t < n; ++t)
+            for (int k = 0; k < K; ++k) {
+                const int32_t e = h_ids[(size_t) t * K + k];
+                if (e < 0 || e >= E) continue;
+                int u = 0;
+                while (u < nu && uniq[u] != e) ++u;
+                if (u == nu) {
+                    if (u >= core::ExpertTier::kMaxK) continue;   // more distinct picks than the lookup holds
+                    uniq[u] = e;
+                    use[u] = core::ExpertTier::Use{};
+                    ++nu;
+                }
+                core::ExpertTier::Use& us = use[u];
+                if (us.nt >= core::ExpertTier::kMaxWindow) continue;   // more rows for this expert than its Use holds
+                us.tok[us.nt] = t;
+                us.row[us.nt] = t * K + k;
+                ++us.nt;
+            }
+        if (nu == 0) continue;
+        // What this layer's head left queued on the bus of the promotions goes out first (glm5next's order): a
+        // promotion from an earlier layer is what gives an expert its place on the card.
+        tier->pump(tl, 2 + n);
+        core::ExpertTier::Lookup lk;
+        // A failed lookup leaves this pass without the experts it owed, so the failure is recorded and the pass is
+        // abandoned: the layers that can report an error check the flag, so this surfaces as an error rather than
+        // as a silently wrong answer.
+        if (!tier->lookup(tl, uniq, nu, lk, m.tier_err)) {
+            m.tier_failed = true;
+            return;
+        }
+        tier->fetch(tl, lk);
+        // the pool's share: the experts neither the card nor the bus holds, over the tile's rows
+        bool cpu = false, reading = false;
+        for (int i = 0; i < nu; ++i) {
+            cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
+            reading = reading || lk.reading[i];
+        }
+        // The card's share: the experts the tier's slots hold, at their own addresses.  The kernel's `blobs` is
+        // indexed by EXPERT NUMBER (it finds the expert from the bounds), so the address of expert `uniq[i]` goes to
+        // `blobs[uniq[i]]`, not to `blobs[i]`.  An expert the card does not hold has no address: its blob stays null
+        // and the kernel skips it (its rows are the pool's).
+        //
+        // A fetched expert's blob is being copied in as this window runs, so its rows cannot be computed from it yet.
+        // The card's share is therefore two plans: the held experts now, and the fetched ones after their copies
+        // have landed (glm5next's pattern).
+        // The address array is DEVICE memory, so it is filled on the host and copied over (writing it from here would
+        // fault: the device's address is not the host's).
+        unsigned long long* blobs_host = m.tier_blobs_host;
+        for (int e = 0; e < E; ++e) blobs_host[e] = 0;
+        int n_held = 0, n_fetched = 0;
+        for (int i = 0; i < nu; ++i) {
+            if (!lk.dev[i]) continue;
+            blobs_host[uniq[i]] = (unsigned long long) lk.dev[i];
+            if (lk.fetched[i]) ++n_fetched; else ++n_held;
+        }
+        unsigned long long* blobs = m.tier_blobs;
+        if (cudaMemcpyAsync(blobs, blobs_host, (size_t) E * sizeof(unsigned long long), cudaMemcpyHostToDevice, s) !=
+            cudaSuccess)
+            return;
+        const size_t blob_bytes = kernels::moe::blob_bytes(H, F);
+        // The card's products SKIP an expert it does not hold (the blob is null), and a skipped row keeps whatever the
+        // last tile left in the destination.  combine_f16 then adds that stale row on top of the pool's own row, which
+        // is a wrong answer, not a wrong-looking one.  So the destination is cleared before the products: the rows the
+        // card computes are written over it, and the rows it skips stay zero (glm5next zeroes the same rows with the
+        // tier's own zero_row()).
+        if (cpu || reading) {
+            if (cudaMemsetAsync(ms.y, 0, (size_t) n * (size_t) K * (size_t) H * sizeof(float), s) != cudaSuccess) return;
+        }
+        if (cpu) tier->start_cpu_window(tl, h_act, lk, use, m.tier_rows);
+        // The card's share of the experts.  The two branches are the flat path's own (moe_apply): the FP4 products for
+        // a chunk-sized tile, and the CPU-quantised products for a small one.  Only the experts' ADDRESSES differ: the
+        // flat path has one allocation for all of them, the tier one address each.
+        if (n < kMoeGrouped) {
+            // a small tile: the CPU-quantised products, with each expert at its own address
+            kernels::moe::Experts ex{L.experts, blob_bytes, E, H, F};
+            ex.blobs = blobs;
+            kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
+            kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
+            kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else {
+        // the grouped products over the experts the card holds: the pairs by expert, the blocks, the products
+        namespace fp4 = prefill::fp4;
+        const int pairs = n * K;
+        kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+        fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
+        fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
+        // A fetched expert's blob is still being copied in: the products must go out behind those copies, or they
+        // would read a half-written blob.  The copies are on the stream, so awaiting them here orders the products
+        // behind them.  glm5next (src/models/glm5next/forward.cpp) splits its card's share into a held plan and a
+        // fetched plan for the same reason; the dense stack's products are one launch over all the experts, so the
+        // wait stands in for the split.
+        if (n_fetched) tier->await_fetch(s);
+        fp4::Product p;
+        p.blobs = blobs;
+        p.stride = blob_bytes;
+        p.blk_off = ms.blk_off;
+        p.blocks = fp4::max_blocks(pairs, E);
+        p.n = E;
+        p.w_rows = 2 * F;
+        p.w_cols = H;
+        p.a4 = ms.a4x;
+        p.gs = ms.gsx;
+        p.bounds = ms.bounds;
+        p.ids = ms.tok;
+        p.tokens = n;
+        p.swiglu = true;
+        p.tail_off = kernels::moe::tail_offset(H, F);
+        uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.gu);
+        p.dst_f16 = h16;
+        p.ld_dst = F;
+        p.two = true;
+        fp4::run(p, s);
+        fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
+        fp4::Product d = p;
+        d.swiglu = false;
+        d.ids = nullptr;
+        d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
+        d.w_rows = H;
+        d.w_cols = F;
+        d.a4 = ms.a4h;
+        d.gs = ms.gsh;
+        d.tile_off = ms.tile_off;
+        d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);
+        d.dst = nullptr;
+        d.dst_ids = ms.dst;
+        d.ld_dst = H;
+        fp4::run(d, s);
+        if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+        kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        }
+        // the pool's rows: the experts the card did not compute
+        // glm5next's order: the pool's own work is finished, then the tier's reads land, then the reading window runs
+        // over the experts the tier is streaming in.  The reading window is NOT nested inside the pool's: an expert
+        // can be reading without the pool having any other work.
+        if (cpu) tier->finish_cpu();
+        if (reading) {
+            // A read that did not land leaves the pass without the experts it owed: the failure is recorded and
+            // reported by the layers that can carry an error, rather than silently producing a wrong answer.
+            if (!tier->await_reads(m.tier_err)) {
+                m.tier_failed = true;
+                return;
+            }
+            tier->start_cpu_window(tl, h_act, lk, use, m.tier_rows, /*reading=*/true);
+            tier->finish_cpu();
+        }
+        // the pool's rows add to the residual: the picks it computed, at their slots, with their weights.  The weights
+        // are on the card (the router's), so the pool's picks carry their weight across with them.
+        if (cpu || reading) {
+            // the weights' region is at the block's own offset (the block is sized for the widest tile, so this
+            // offset does not move with the tile's row count)
+            const uint8_t* wgt_stage = stage + stage_wgt_off;
+            if (cudaMemcpyAsync(const_cast<uint8_t*>(wgt_stage), ms.wgt, wgt_bytes, cudaMemcpyDeviceToHost, s) !=
+                cudaSuccess)
+                return;
+            if (cudaStreamSynchronize(s) != cudaSuccess) return;
+            const float* h_wgt = reinterpret_cast<const float*>(wgt_stage);
+            // The pick of each row the pool computed: its slot in the tile (t * n_used + k).  The arrays are DEVICE
+            // memory, so they are filled on the host and copied over.
+            int32_t* pick = m.tier_h_pick;
+            int32_t* mask = m.tier_h_mask;
+            int n_pick = 0;
+            const int max_pick = core::ExpertTier::kMaxK * core::ExpertTier::kMaxWindow;
+            for (int i = 0; i < nu; ++i) {
+                const bool pooled = !lk.dev[i] && !lk.peer[i] && !lk.dropped[i];
+                if (!pooled) continue;
+                for (int j = 0; j < use[i].nt; ++j) {
+                    if (n_pick >= max_pick) break;
+                    pick[n_pick] = use[i].row[j];
+                    mask[n_pick] = 1;
+                    ++n_pick;
+                }
+            }
+            if (n_pick > 0) {
+                // the pool's rows are in the pinned block, in the pool's own row order: the pick's row
+                float* rows = m.tier_rows;
+                // the rows the pool wrote are at rows[pick * n_embd], so the card's read of them is a plain copy
+                if (cudaHostGetDevicePointer((void**) &rows, m.tier_rows, 0) != cudaSuccess) rows = m.tier_rows;
+                // the weights the picks carry, on the host
+                float* h_pw = m.tier_h_w;
+                for (int j = 0; j < n_pick; ++j) h_pw[j] = h_wgt[pick[j]];
+                if (cudaMemcpy(m.tier_pick, pick, (size_t) n_pick * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return;
+                if (cudaMemcpy(m.tier_mask, mask, (size_t) n_pick * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return;
+                if (cudaMemcpy(m.tier_w, h_pw, (size_t) n_pick * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return;
+                kernels::moe::combine_pool(resid + (size_t) t0 * H, rows, m.tier_w, m.tier_pick, m.tier_mask, n_pick, n, H, K, s);
+                // the experts the pool computed are promoted to the card, so the next window finds them there
+                tier->promote(tl, lk);
+                tier->mark_gap(s);   // the promotions' copies start behind the sum
+            }
+        }
+    }
+}
+
+void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
     namespace mmq = prefill::mmq;
     const Geometry& g = m.g;
@@ -857,24 +1112,458 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     m.tier_failed = false;   // this pass's own verdict (a failure in an earlier one is that one's)
-    // The tier counts tokens for its placement bookkeeping: a window is one row per token.  Without this the
-    // tier's claim counter never comes back to zero, so after the first 128 claims every promotion is refused
-    // and the tier stops promoting for the rest of the run.  The same call the glm5next path makes.
-    if (m.tier) m.tier->begin_token(T);
-    chunk_start(m, st, tokens, rows, T, pos3);
-    const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
-    if (!paced) {
-        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps);
-    } else {
-        constexpr int kSlice = 2;   // layers a slice launches
-        for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {
-            if (i >= 2) cudaEventSynchronize(m.pace[i % 2]);   // the slice before the last has run
-            // the slice's share of the step budget: its rows times its part of the layers
-            const int64_t cost = ((int64_t) T * std::min(kSlice, m.g.n_layers - l0) + m.g.n_layers - 1) / m.g.n_layers;
-            model::beside_take(cost);
-            chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps);
-            cudaEventRecord(m.pace[i % 2], st.stream);
+    // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
+    st.alt_ready = T == 1 && st.gdn_alt != nullptr;
+    cudaGraphExec_t& wg = st.wg[st.gdn != st.gdn_first ? 1 : 0][T];
+    if (wg) {
+        if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
+        return cuda_ok("dense window", err);
+    }
+    // The first window of T rows runs as launched, then is captured for the next ones.  A layer split's window waits on the
+    // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
+    // the card to idle) while a wait holds the card.
+    const bool split = m.hand != nullptr;
+    // A tier's window reads its picks back to the host (the CPU pool computes the experts the card does not hold),
+    // and a host readback cannot be captured: the capture fails on the sync and the error surfaces later, at an
+    // unrelated kernel.  So a tiered model's window is launched, not captured.
+    if (m.tier) {
+        window_body(m, st, T, pos);
+        dump_window_rows(m, T, pos, s);
+        // A tier failure inside the window leaves the rows without the experts they owed, so the window is an
+        // error, not an answer.  The tier's own text says what failed.
+        if (m.tier_failed) {
+            err = "the expert tier failed: " + m.tier_err;
+            return false;
         }
+        return cuda_ok("dense window", err);
+    }
+    if (!split) {
+        window_body(m, st, T, pos);
+        if (!cuda_ok("dense window", err)) return false;
+    }
+    cudaGraph_t graph = nullptr;
+    if (const cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed); e != cudaSuccess)
+        return cuda_fail("dense window capture", e);
+    window_body(m, st, T, pos);
+    const cudaError_t ec = cudaStreamEndCapture(s, &graph);
+    const cudaError_t ei = ec == cudaSuccess ? cudaGraphInstantiate(&wg, graph, 0) : ec;
+    if (ei != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        wg = nullptr;
+        return cuda_fail("dense window capture", ei);
+    }
+    cudaGraphDestroy(graph);
+    if (split) {
+        if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
+    }
+    return cuda_ok("dense window", err);
+}
+
+// The split's flags lowered for the next window: both cards are past the last one's (the main card's stream has met the
+// second card's flag, and the second card met the main card's before raising it).
+void lower_flags(SplitHand& h) {
+    volatile uint32_t* f = h.flag;
+    f[0] = 0;
+    f[1] = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+}  // namespace
+
+bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
+                    std::string& err) {
+    if (m.split) {   // the later cards' graphs first: each waits for the residual from the card before it
+        lower_flags(*m.hand);
+        if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
+        const core::OnDevice on(m.split_dev);
+        if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err)) return false;
+    }
+    return launch_window(m, st, tokens, T, pos, pos3, err);
+}
+
+namespace {
+
+// ---- a batch window: the rows of several sessions packed (m.ws.x), the sequence-bound steps per segment
+
+int32_t* batch_pos0(Model& m) { return reinterpret_cast<int32_t*>(reinterpret_cast<char*>(m.ws.btab) + offsetof(BatchTable, pos0)); }
+
+void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, int rows, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int H = g.n_embd, AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
+    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
+    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
+    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
+    // each segment's queries and cache cells, then every segment's attention in one launch
+    int row = 0;
+    kernels::GqaSeg as[kBatch];
+    for (int k = 0; k < S; ++k) {
+        SessionState& st = *segs[k].st;
+        const int T = segs[k].T;
+        const int32_t* p0 = batch_pos0(m) + k;
+        kernels::attn_qk_prepare(b.qfull + (size_t) row * 2 * AQ, b.k + (size_t) row * KV, b.v + (size_t) row * KV, L.q_norm,
+                                 L.k_norm, g.eps, g.rope, b.pos + (size_t) row * 3, T, g.n_head, g.n_kv,
+                                 b.qo + (size_t) row * AQ, st.kc[(size_t) ai], st.vc[(size_t) ai], segs[k].pos, s, 256, true, 0, p0,
+                                 st.kq[(size_t) ai], st.far_kv[(size_t) ai]);
+        as[k].T = T;
+        as[k].k_cache = st.kc[(size_t) ai];
+        as[k].v_cache = st.vc[(size_t) ai];
+        as[k].pos0 = segs[k].pos;
+        as[k].pos_dev = p0;
+        as[k].q8 = st.kq[(size_t) ai];
+        as[k].far_kv = st.far_kv[(size_t) ai];
+        row += T;
+    }
+    const bool k5 = m.o.kv_k8v5;
+    const bool gated = on_wg(L.o.type) && !k5;
+    {
+        static int layer_no = 0;
+        SessionState& st0 = *segs[0].st;
+        dump_kv_cells(m, "win", layer_no++, st0.kq[(size_t) ai], st0.kc[(size_t) ai], st0.vc[(size_t) ai], 16, g.n_kv,
+                      g.head_dim, s);
+    }
+    {
+        // --diag-dump: the segments' cell bases (the device's own and the host's), and the row counts:
+        // the attention's row range comes from the DEVICE's base (row_pos0(r) = *pos_dev), so if it is not
+        // the segment's own base the row reads the wrong cells.
+        static int layer_no = 0;
+        if (!m.o.diag_dump.empty()) {
+            int32_t dev_base[8] = {0};
+            int32_t host_base[8] = {0};
+            int seg_T[8] = {0};
+            cudaStreamSynchronize(s);
+            for (int k = 0; k < S && k < 8; ++k) {
+                cudaMemcpy(&dev_base[k], batch_pos0(m) + k, sizeof(int32_t), cudaMemcpyDeviceToHost);
+                host_base[k] = (int32_t) segs[k].pos;
+                seg_T[k] = segs[k].T;
+            }
+            const std::string f = m.o.diag_dump + "/segs." + std::to_string(layer_no) + ".txt";
+            if (FILE* fh = std::fopen(f.c_str(), "w")) {
+                std::fprintf(fh, "the segments %d, the rows %d, the window's pos %lld\n", S, rows, (long long) segs[0].pos);
+                for (int k = 0; k < S && k < 8; ++k)
+                    std::fprintf(fh, "  segment %d: the device's cell base %d, the host's %d, its rows %d\n", k, dev_base[k],
+                                 host_base[k], seg_T[k]);
+                std::fclose(fh);
+            }
+        }
+    }
+    kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
+                                  gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
+    dump_attn_q(m, "win", b.qo, rows, segs[0].pos, s);
+    if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
+    win_attn_out(m, L, rows, s, k5);
+}
+
+void batch_gdn(Model& m, const Layer& L, int gi, const BatchSeg* segs, int S, int rows, int max_n, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int H = g.n_embd, C = g.conv_channels();
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, rows, g.eps, s);
+    kernels::DecRecArgs a = gdn_args(m, L);
+    a.qkv = b.rq;
+    // the gates once per row and head (they read b.xn only), beside the qkv/z product
+    cudaEventRecord(m.gate_fork, s);
+    cudaStreamWaitEvent(m.gate_side, m.gate_fork, 0);
+    {
+        kernels::PdlScope p(true, true);
+        kernels::dec_gdn_gates(a, rows, b.gab, m.gate_side);
+    }
+    cudaEventRecord(m.gate_join, m.gate_side);
+    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, b.rq}, {&L.z, b.z}}, rows, s);
+    cudaStreamWaitEvent(s, m.gate_join, 0);
+    // the raw output in b.y, normed there in place when the out product reads fp32 rows
+    a.o = b.y;
+    if (on_wg(L.out.type)) { a.y16 = (uint16_t*) b.xq; a.y = nullptr; }
+    // a block row a segment, its GDN rows straight into its session's store (the commit's)
+    // in a graph the recurrence still starts early behind the product (its edge from the gates is programmatic too,
+    // and it reads them after its wait); launched directly it follows the join the plain way
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(s, &cap);
+    {
+        kernels::PdlScope p(true, cap != cudaStreamCaptureStatusActive);
+        kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * segs[0].st->gdn_floats, S, max_n, rows, s,
+                                       b.btab->sdst, (size_t) gi * kWindow * C, (size_t) gi * kWindow * g.gdn_v_heads, b.gab);
+    }
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
+}
+
+}  // namespace
+
+// The batch window's work on the device, all of it from device inputs (tokens, positions, the segment table), so it can be
+// captured once per composition (the sessions and their row counts) and replayed at any positions.
+void batch_body(Model& m, const BatchSeg* segs, int S) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const cudaStream_t s = segs[0].st->stream;
+    const int H = g.n_embd;
+    int rows = 0, max_n = 1;
+    for (int k = 0; k < S; ++k) {
+        rows += segs[k].T;
+        max_n = std::max(max_n, segs[k].T);
+    }
+    const Weights& w = m.wd;
+    {
+        kernels::PdlScope pdl(true);
+        if (m.lb == 0) embed_rows(m, b.tok, rows, s);
+        // the block drafter's features packed in b.dacc until every session has its own
+        window_layers(m, rows, b.dacc, [&](int il) {
+            const Layer& L = w.layers[(size_t) il];
+            if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], segs, S, rows, max_n, s);
+            else batch_attn(m, L, m.attn_index[(size_t) il], segs, S, rows, s);
+            win_ffn(m, L, rows, s);
+        }, s);
+        if (m.lb > 0) return;   // the second card of a split has no head
+        bool need_xn = !on_wg(w.head.type);
+        for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
+        prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+    }
+    int row = 0;
+    for (int k = 0; k < S; row += segs[k++].T) {
+        SessionState& st = *segs[k].st;
+        const size_t T = (size_t) segs[k].T;
+        if (m.o.drafter == Drafter::Block)
+            cudaMemcpyAsync(st.dacc, b.dacc + (size_t) row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        if (st.hid)   // the drafter's
+            cudaMemcpyAsync(st.hid, b.xn + (size_t) row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        cudaMemcpyAsync(st.logits, b.hl + (size_t) row * g.n_vocab, T * g.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    }
+}
+
+void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3) {
+    WindowScratch& b = m.ws;
+    const cudaStream_t s = segs[0].st->stream;
+    if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
+    int rows = 0;
+    BatchTable tab{};
+    for (int k = 0; k < S; ++k) {
+        SessionState& st = *segs[k].st;
+        const int T = segs[k].T;
+        st.alt_ready = false;   // the batch recurrence leaves its state to the commit
+        tab.pos0[k] = (int32_t) segs[k].pos;
+        tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos};
+        tab.sdst[k] = {st.rec_qkv, st.rec_h, st.rec_gate, st.rec_beta};
+        rows += T;
+    }
+    const int32_t bounds[2] = {0, rows};
+    cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(b.btab, &tab, sizeof tab, cudaMemcpyHostToDevice, s);
+    if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(b.pos, pos3, (size_t) rows * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+}
+
+namespace {
+
+// One card of a layer split's batch window (forward_batch); `tokens` null on the second card. Only captured, as
+// launch_window's: each card's graph by composition in its model's batch.
+bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
+    const cudaStream_t s = segs[0].st->stream;
+    stage_batch(m, segs, S, tokens, pos3);
+    model::GraphLru<core::CapturedGraph>::Key key;
+    for (int k = 0; k < S; ++k) key.insert(key.end(), {(uint64_t) (uintptr_t) segs[k].st, (uint64_t) segs[k].T});
+    if (core::CapturedGraph* g = m.batch.graphs.find(key)) {
+        if (!g->launch(s, err)) return false;
+        return cuda_ok("dense batch window", err);
+    }
+    core::CapturedGraph g;
+    if (!g.begin(s, err)) return false;
+    batch_body(m, segs, S);
+    if (!g.end(s, err)) return false;
+    if (!m.batch.graphs.insert(std::move(key), std::move(g)).launch(s, err)) return false;
+    return cuda_ok("dense batch window", err);
+}
+
+}  // namespace
+
+bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
+    if (m.split) {   // the later cards' sessions, their graphs first: each waits for the residual from the card before it
+        lower_flags(*m.hand);
+        if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
+        std::vector<BatchSeg> ps((size_t) S);
+        for (int k = 0; k < S; ++k) ps[(size_t) k] = {segs[k].st->peer.get(), segs[k].T, segs[k].pos};
+        const core::OnDevice on(m.split_dev);
+        if (!forward_batch(*m.split_model, ps.data(), S, nullptr, pos3, err)) return false;
+    }
+    return launch_batch(m, segs, S, tokens, pos3, err);
+}
+
+void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
+                 const int32_t* bounds) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const cudaStream_t s = st.stream;
+    const int H = g.n_embd;
+    const int32_t own[2] = {0, T};
+    cudaMemcpyAsync(b.bounds, bounds ? bounds : own, sizeof own, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (tokens == nullptr && rows == nullptr) return;   // the residual is placed by the caller
+    // the chunk's input rows in FP32 (tmp), then the BF16 residual (the BF16 embedding rows exactly)
+    if (rows != nullptr) {
+        cudaMemcpyAsync(b.tmp, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
+    } else {
+        cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+        dump_embedding_rows(m, "chk", b.tmp, T, pos3 ? pos3[0] : -1, s);
+    }
+    kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
+    // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
+    if (st.mtp_kc != nullptr) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+}
+
+// --diag-dump: one file per (layer, row) with that row's hidden state, so two prompt lengths can be
+// compared row by row.  A causal layer's row i does not depend on the rows after it, so the SAME
+// prompt's first i rows must produce the same hidden states whether the prompt was i+1 rows long or
+// longer.  That is the self-consistency a prompt-length-dependent fault breaks.
+void dump_layer(Model& m, int layer, int T, int64_t pos, cudaStream_t s) {
+    const int H = m.g.n_embd;
+    const uint16_t* x = residual(m.cs);
+    // the residual is BF16, so the dump converts it to FP32 the same way the next layer reads it
+    std::vector<uint16_t> xb((size_t) T * H);
+    std::vector<float> h((size_t) T * H);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(xb.data(), x, xb.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    for (size_t i = 0; i < xb.size(); ++i) h[i] = basalt::kernels::f32_from_f16(xb[i]);
+    for (int t = 0; t < T; ++t) {
+        const std::string path = m.o.diag_dump + "/l." + std::to_string(layer) + "." +
+                                 std::to_string(pos + t) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(h.data() + (size_t) t * H, sizeof(float), H, f);
+            std::fclose(f);
+        }
+    }
+}
+
+void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last) {
+    const Geometry& g = m.g;
+    const Weights& w = m.w;
+    const cudaStream_t s = st.stream;
+    // A chunk gives no logits (a prompt's last token runs as a decode window), so the last layer's rows are read only by
+    // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
+    // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN
+    // is not run.
+    const bool last_read = read_last || st.mtp_kc != nullptr ||
+                           (taps && std::find(taps->target_layers.begin(), taps->target_layers.end(), g.n_layers - 1) !=
+                                        taps->target_layers.end());
+    // K/V streaming: the next attention layer that attends gets its earlier far cells staged meanwhile
+    const auto prefetch_from = [&](int il0) {
+        if (m.stage.at >= pos) return;
+        for (int j = il0; j < l1; ++j)
+            if (w.layers[(size_t) j].kind == Mixer::Attention) {
+                if (j < g.n_layers - 1 || last_read) stage_prefetch(m, st.far_kv[(size_t) m.attn_index[(size_t) j]], pos, s);
+                return;
+            }
+    };
+    prefetch_from(l0);
+    size_t next_target = 0;
+    if (taps)
+        while (next_target < taps->target_layers.size() && taps->target_layers[next_target] < l0) ++next_target;
+    for (int il = l0; il < l1; ++il) {
+        const Layer& L = w.layers[(size_t) il];
+        const bool unread = il == g.n_layers - 1 && !last_read;
+        if (L.kind == Mixer::Gdn) {
+            chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
+        } else {
+            const int ai = m.attn_index[(size_t) il];
+            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai]);
+            if (!unread) prefetch_from(il + 1);
+        }
+        if (unread) break;
+        chunk_ffn(m, L, T, s);
+        if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
+            chunk_tap(m, st, T, *taps, next_target++);
+        // --diag-dump: each layer's output rows, so a prompt's rows can be compared across two prompt
+        // lengths.  A causal layer's row i must be the SAME whether the prompt had i+1 rows or more:
+        // that self-consistency is what a prompt-length-dependent fault breaks, and it needs no
+        // reference model.
+        if (!m.o.diag_dump.empty()) dump_layer(m, il, T, pos, s);
+    }
+}
+
+void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j) {
+    ChunkScratch& b = m.cs;
+    const cudaStream_t s = st.stream;
+    const int H = m.g.n_embd;
+    const Linear& fc = taps.fc[j];
+    kernels::to_f32(residual(b), b.xn, (int64_t) T * H, s);   // the target layer's rows for the drafter's fc
+    chunk_act(m, b.xn, fc.type, H, T, s);
+    gemm(m, fc, j == 0 ? b.dacc : b.tmp, T, s);
+    if (j > 0) kernels::add_scaled(b.dacc, b.tmp, nullptr, (int64_t) T * H, s);
+}
+
+void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64_t pos) {
+    const BlockDrafter& bd = m.w.dflash;
+    ChunkScratch& b = m.cs;
+    const cudaStream_t s = st.stream;
+    const int H = m.g.n_embd;
+    kernels::rms_norm_rows(dacc, bd.hidden_norm, b.xn, n, H, bd.eps, s);
+    chunk_act(m, b.xn, bd.layers[0].k.type, H, n, s);
+    std::vector<int32_t> p3;
+    text_positions(p3, n, pos, 0);
+    cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    kernels::RopeSpec rope = block_rope(bd);
+    for (size_t l = 0; l < bd.layers.size(); ++l) {
+        const BlockDrafter::Layer& D = bd.layers[l];
+        gemm(m, D.k, b.k, n, s);
+        gemm(m, D.v, b.v, n, s);
+        kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, D.k_norm, bd.eps, rope, b.pos, n, 0, bd.n_kv, nullptr,
+                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap);
+    }
+}
+
+bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& err, const int32_t* pos3) {
+    const Geometry& g = m.g;
+    const Weights& w = m.w;
+    ChunkScratch& b = m.cs;
+    const cudaStream_t s = st.stream;
+    const int H = g.n_embd;
+    if (m.o.drafter == Drafter::Block) block_ctx_chunk(m, st, b.dacc, T, pos);   // the chunk's rows become its context
+    if (!cuda_ok("dense chunk", err)) return false;
+    if (st.mtp_kc == nullptr) return true;
+    // the drafter's pairs (main's normed row at cell c, the input row at c + 1): the waiting tail first
+    kernels::rms_norm_rows(residual(b), w.out_norm, b.hn + H, T, H, g.eps, s);
+    const bool tail = st.tail_cell == pos - 1 && pos > 0;
+    const int32_t prev_tail[3] = {st.tail_pos3[0], st.tail_pos3[1], st.tail_pos3[2]};
+    if (tail) cudaMemcpyAsync(b.hn, st.tail, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    cudaMemcpyAsync(st.tail, b.hn + (size_t) T * H, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    st.tail_cell = pos + T - 1;
+    if (pos3 != nullptr) {
+        const int32_t* last = pos3 + (size_t) (T - 1) * 3;
+        st.tail_pos3[0] = last[0];
+        st.tail_pos3[1] = last[1];
+        st.tail_pos3[2] = last[2];
+    } else {
+        st.tail_pos3[0] = st.tail_pos3[1] = st.tail_pos3[2] = (int32_t) (pos + T - 1 + st.rope_delta);
+    }
+    // the embeddings moved past the normed rows: emb rows [T][H] at b.cat, normed rows at b.hn (+H when no tail)
+    const int n = tail ? T : T - 1;
+    if (n <= 0) return true;
+    std::vector<int32_t> mtp_pos3;
+    if (pos3 != nullptr) {
+        mtp_pos3.resize((size_t) n * 3);
+        size_t dst = 0;
+        if (tail) {
+            mtp_pos3[0] = prev_tail[0];
+            mtp_pos3[1] = prev_tail[1];
+            mtp_pos3[2] = prev_tail[2];
+            dst = 3;
+        }
+        if (T > 1) std::copy(pos3, pos3 + (size_t) (T - 1) * 3, mtp_pos3.data() + dst);
+    }
+    return mtp_chunk(m, st, tail ? b.hn : b.hn + H, nullptr, tail ? b.cat : b.cat + H, n, tail ? pos - 1 : pos, err,
+                     pos3 != nullptr ? mtp_pos3.data() : nullptr);
+}
+
+bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
+                   const int32_t* pos3, std::string& err) {
+    if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
+    if (!m.ensure_chunk(err)) return false;
+    m.tier_failed = false;   // this pass's own verdict (a failure in an earlier one is that one's)
+    chunk_start(m, st, tokens, rows, T, pos3);
+    chunk_layers(m, st, T, pos, 0, m.g.n_layers, m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr);
+    // A tier failure inside the chunk leaves the rows without the experts they owed, so the chunk is an error,
+    // not an answer.  The tier's own text says what failed.
+    if (m.tier_failed) {
+        err = "the expert tier failed: " + m.tier_err;
+        return false;
     }
     return chunk_finish(m, st, T, pos, err, pos3);
 }

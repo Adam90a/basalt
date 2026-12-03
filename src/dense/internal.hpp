@@ -184,18 +184,50 @@ public:
     kernels::KvInt8 kv8;
     cudaStream_t stage_side = nullptr;
     cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
-    core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
-    int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
-                                                 // GDN buffer (batch windows commit instead), so a slot costs less
-    uint64_t last_fixed = 0;                     // with the KV pool: what a running slot takes from it at least
-    std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
-    std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
-    // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
-    // beside it in what it leaves
-    cudaStream_t pre_stream = nullptr;
-    cudaStream_t clear_stream = nullptr;         // new KV pages are cleared here, at the greatest priority, behind nothing
-    cudaEvent_t pre_in = nullptr, pre_out = nullptr;
-    cudaEvent_t pace[2] = {};                    // a paced chunk's last two slices of layers
+    std::unique_ptr<prefill::mmq::Context> mmq;
+    // the routed experts' tier, when the model does not fit them all on the card: the VRAM tier (the hot experts), the
+    // host tier (the rest, read from the pack) and the CPU pool (the ones neither holds).  Null: every expert is on the
+    // card, in one flat allocation, and the layer's `experts` pointer addresses them.
+    std::shared_ptr<core::ExpertTier> tier;
+    std::shared_ptr<core::ExpertTierSpec> tier_spec;   // the tier's spec, when the experts do not fit on the card
+    core::LoadPlan* tier_reads = nullptr;               // the plan the tier's reads are queued in (the start's one pass)
+    // the tier's staging: the pinned block the router's picks and the activation cross in, the per-expert address array
+    // the grouped products take, and the pinned rows the CPU pool writes its share into
+    uint8_t* tier_stage = nullptr;
+    size_t tier_stage_bytes = 0;
+    unsigned long long* tier_blobs = nullptr;         // the device address array (one entry per expert)
+    unsigned long long* tier_blobs_host = nullptr;    // the host's copy of it, filled and copied over
+    float* tier_rows = nullptr;
+    size_t tier_rows_bytes = 0;
+    std::string tier_err;
+    /// A tier failure (a lookup or a read that did not land) leaves the forward pass without the experts it
+    /// owed, so the pass cannot be trusted.  The tier's own error text is in tier_err; this flag is what the
+    /// layers that can report an error check, so the failure surfaces as an error instead of a wrong answer.
+    bool tier_failed = false;
+    int moe_tile = kMoeTile;               // the routed experts' tile: how many rows the scratch holds at a time
+    int tier_layer_base = 0;               // the tier's layer 0 in the model's own layer numbers
+    /// The layer's own number in the tier's numbering: the tier's layers are the model's, in order, so the layer's
+    /// place in `w.layers` is its number.  The drafter's layer (the MTP) is the tier's last layer, its own experts
+    /// beside the body's.
+    int tier_layer_of(const Layer& l) const {
+        for (size_t i = 0; i < w.layers.size(); ++i)
+            if (&w.layers[i] == &l) return (int) i;
+        // The decode windows read the weights' COPY (wd): the same layers, at other addresses.  A layer's place in
+        // the model is its index, so the copy's layer has the same number.
+        for (size_t i = 0; i < wd.layers.size(); ++i)
+            if (&wd.layers[i] == &l) return (int) i;
+        // the drafter's layer: the tier's last layer, in either copy
+        if (w.mtp.present && (&w.mtp.layer == &l || &wd.mtp.layer == &l)) return (int) w.layers.size();
+        return -1;
+    }
+    bool tier_pending_rows = false;        // the pool's rows are still to be added to the residual
+    // the pool's picks: their slots in the tile, which of them the pool computed, and their weights
+    int32_t* tier_pick = nullptr;
+    int32_t* tier_mask = nullptr;
+    float* tier_w = nullptr;
+    int32_t* tier_h_pick = nullptr;        // the host's copies (the staging block is small)
+    int32_t* tier_h_mask = nullptr;
+    float* tier_h_w = nullptr;
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
