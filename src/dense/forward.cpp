@@ -88,6 +88,46 @@ const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int ty
 
 // --diag-dump: the attention's q row, so the decode's row can be compared with the prompt's row at
 // the same position - the same token, the same position, the same cells: the q must be identical.
+
+// --diag-dump: the K/V cache's cells, so the cells the decode READS can be compared with the cells the
+// prompt WROTE.  The attention is proven exact given the cells, so a difference here is the fault.
+void dump_kv_cells(Model& m, const char* tag, int idx, const kernels::KvInt8& q8, const uint16_t* kc16,
+                   const uint16_t* vc16, int n_cells, int n_kv, int hd, cudaStream_t s) {
+    if (m.o.diag_dump.empty()) return;
+    const size_t rows = (size_t) n_cells * n_kv;
+    const size_t values = rows * (size_t) hd;
+    auto put = [&](const std::string& name, const void* data, size_t bytes) {
+        const std::string p = m.o.diag_dump + "/" + name;
+        if (FILE* f = std::fopen(p.c_str(), "wb")) {
+            if (data) std::fwrite(data, 1, bytes, f);
+            std::fclose(f);
+        }
+    };
+    cudaStreamSynchronize(s);
+    if (q8.k) {   // the int8 (or fp4) cache: the codes and their scales
+        const size_t code_n = kernels::kv_code_bytes(values, q8.fp4);
+        const size_t scale_n = kernels::kv_scale_bytes(values, q8.fp4);
+        std::vector<uint8_t> kc(code_n), vc(code_n);
+        std::vector<uint8_t> ks(scale_n), vs(scale_n);
+        if (q8.k) cudaMemcpy(kc.data(), q8.k, code_n, cudaMemcpyDeviceToHost);
+        if (q8.v) cudaMemcpy(vc.data(), q8.v, code_n, cudaMemcpyDeviceToHost);
+        if (q8.ks) cudaMemcpy(ks.data(), q8.ks, scale_n, cudaMemcpyDeviceToHost);
+        if (q8.vs) cudaMemcpy(vs.data(), q8.vs, scale_n, cudaMemcpyDeviceToHost);
+        const std::string t = std::string(tag) + "." + std::to_string(idx);
+        put("kvcodes.k." + t + ".bin", kc.data(), code_n);
+        put("kvcodes.v." + t + ".bin", vc.data(), code_n);
+        put("kvscales.k." + t + ".bin", ks.data(), scale_n);
+        put("kvscales.v." + t + ".bin", vs.data(), scale_n);
+    } else {   // the fp16 cache
+        std::vector<uint16_t> kh(values), vh(values);
+        if (kc16) cudaMemcpy(kh.data(), kc16, values * 2, cudaMemcpyDeviceToHost);
+        if (vc16) cudaMemcpy(vh.data(), vc16, values * 2, cudaMemcpyDeviceToHost);
+        const std::string t = std::string(tag) + "." + std::to_string(idx);
+        put("kvcodes.k." + t + ".bin", kh.data(), values * 2);
+        put("kvcodes.v." + t + ".bin", vh.data(), values * 2);
+    }
+}
+
 void dump_attn_q(Model& m, const char* tag, const float* q, int T, int64_t pos, cudaStream_t s) {
     if (m.o.diag_dump.empty()) return;
     const int AQ = m.g.n_head * m.g.head_dim;
@@ -441,6 +481,12 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, cells, q8,
                              gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv);
     dump_attn_q(m, "win", b.qo, T, pos, s);
+    {
+        static int64_t last_pos = -1;
+        static int layer_no = 0;
+        if (pos != last_pos) { layer_no = 0; last_pos = pos; }
+        dump_kv_cells(m, "win", layer_no++, q8, kc, vc, 16, g.n_kv, g.head_dim, s);
+    }
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -462,6 +508,844 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
+<<<<<<< HEAD
+=======
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+}
+
+// The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
+// [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
+// join the BF16 residual.  `shared_ready`: the event the shared expert's output is complete at (made on another stream).
+// The routed experts of one layer, with a tier: the experts are addressed one by one (the VRAM tier's copies, the ones
+// the bus copied in, and the ones the host pool computes), the router's picks cross to the host so the pool can read the
+// activation there, and the card's rows and the pool's rows are summed into the residual.
+//
+// The card's share runs the same grouped FP4 products as the flat path, with the layer's experts addressed through the
+// tier's per-expert pointers.  The pool's share runs on the CPU while the card's runs, and the two are summed where the
+// flat path sums the experts' rows.
+void moe_apply_tier(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s,
+                    cudaEvent_t shared_ready) {
+    const Geometry& g = m.g;
+    MoeScratch& ms = m.moe;
+    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
+    core::ExpertTier* tier = m.tier.get();
+    // the layer's expert number in the tier's own numbering (the tier covers the routed-expert layers)
+    const int tl = m.tier_layer_base + m.tier_layer_of(L);
+    for (int t0 = 0; t0 < T; t0 += m.moe_tile) {
+        const int n = std::min(m.moe_tile, T - t0);
+        const float* x = xn + (size_t) t0 * H;
+        if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);
+        else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
+        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
+        // The tier takes its ids on the host, and the pool reads the activation there, so the picks and the rows cross
+        // once per layer.  The pinned staging block holds both.
+        const size_t ids_bytes = (size_t) n * K * sizeof(int32_t);
+        const size_t act_bytes = (size_t) n * H * sizeof(float);
+        const size_t wgt_bytes = (size_t) n * K * sizeof(float);
+        uint8_t* stage = m.tier_stage;
+        if (stage == nullptr) {
+            // three regions: the picks' ids, the tile's activation rows, and the picks' weights.  They are separate
+            // because the pool reads the activation while the weights come back from the card.
+            if (cudaHostAlloc(&stage, ids_bytes + act_bytes + wgt_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            m.tier_stage = stage;
+            m.tier_stage_bytes = ids_bytes + act_bytes + wgt_bytes;
+        }
+        if (cudaMemcpyAsync(stage, ms.idx, ids_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return;
+        if (cudaMemcpyAsync(stage + ids_bytes, x, act_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return;
+        if (cudaStreamSynchronize(s) != cudaSuccess) return;
+        const int32_t* h_ids = reinterpret_cast<const int32_t*>(stage);
+        const float* h_act = reinterpret_cast<const float*>(stage + ids_bytes);
+        // The distinct picks of the tile, and which of its rows each one covers.  The tier's arrays are fixed: the
+        // lookup holds kMaxK distinct experts and each one's Use holds kMaxWindow rows.  A tile wider than that would
+        // overrun both, so the tile is sized to fit (internal.hpp's moe_tile_rows) and the counts are checked here.
+        int32_t uniq[core::ExpertTier::kMaxK];
+        core::ExpertTier::Use use[core::ExpertTier::kMaxK];
+        int nu = 0;
+        for (int t = 0; t < n; ++t)
+            for (int k = 0; k < K; ++k) {
+                const int32_t e = h_ids[(size_t) t * K + k];
+                if (e < 0 || e >= E) continue;
+                int u = 0;
+                while (u < nu && uniq[u] != e) ++u;
+                if (u == nu) {
+                    if (u >= core::ExpertTier::kMaxK) continue;   // more distinct picks than the lookup holds
+                    uniq[u] = e;
+                    use[u] = core::ExpertTier::Use{};
+                    ++nu;
+                }
+                core::ExpertTier::Use& us = use[u];
+                if (us.nt >= core::ExpertTier::kMaxWindow) continue;   // more rows for this expert than its Use holds
+                us.tok[us.nt] = t;
+                us.row[us.nt] = t * K + k;
+                ++us.nt;
+            }
+        if (nu == 0) continue;
+        // What this layer's head left queued on the bus of the promotions goes out first (glm5next's order): a
+        // promotion from an earlier layer is what gives an expert its place on the card.
+        tier->pump(tl, 2 + n);
+        core::ExpertTier::Lookup lk;
+        if (!tier->lookup(tl, uniq, nu, lk, m.tier_err)) return;
+        tier->fetch(tl, lk);
+        // the pool's share: the experts neither the card nor the bus holds, over the tile's rows
+        bool cpu = false, reading = false;
+        for (int i = 0; i < nu; ++i) {
+            cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
+            reading = reading || lk.reading[i];
+        }
+        // The card's share: the experts the tier's slots hold, at their own addresses.  The kernel's `blobs` is
+        // indexed by EXPERT NUMBER (it finds the expert from the bounds), so the address of expert `uniq[i]` goes to
+        // `blobs[uniq[i]]`, not to `blobs[i]`.  An expert the card does not hold has no address: its blob stays null
+        // and the kernel skips it (its rows are the pool's).
+        //
+        // A fetched expert's blob is being copied in as this window runs, so its rows cannot be computed from it yet.
+        // The card's share is therefore two plans: the held experts now, and the fetched ones after their copies
+        // have landed (glm5next's pattern).
+        // The address array is DEVICE memory, so it is filled on the host and copied over (writing it from here would
+        // fault: the device's address is not the host's).
+        unsigned long long* blobs_host = m.tier_blobs_host;
+        for (int e = 0; e < E; ++e) blobs_host[e] = 0;
+        int n_held = 0, n_fetched = 0;
+        for (int i = 0; i < nu; ++i) {
+            if (!lk.dev[i]) continue;
+            blobs_host[uniq[i]] = (unsigned long long) lk.dev[i];
+            if (lk.fetched[i]) ++n_fetched; else ++n_held;
+        }
+        unsigned long long* blobs = m.tier_blobs;
+        if (cudaMemcpyAsync(blobs, blobs_host, (size_t) E * sizeof(unsigned long long), cudaMemcpyHostToDevice, s) !=
+            cudaSuccess)
+            return;
+        const size_t blob_bytes = kernels::moe::blob_bytes(H, F);
+        // The card's products SKIP an expert it does not hold (the blob is null), and a skipped row keeps whatever the
+        // last tile left in the destination.  combine_f16 then adds that stale row on top of the pool's own row, which
+        // is a wrong answer, not a wrong-looking one.  So the destination is cleared before the products: the rows the
+        // card computes are written over it, and the rows it skips stay zero (glm5next zeroes the same rows with the
+        // tier's own zero_row()).
+        if (cpu || reading) {
+            if (cudaMemsetAsync(ms.y, 0, (size_t) n * (size_t) K * (size_t) H * sizeof(float), s) != cudaSuccess) return;
+        }
+        if (cpu) tier->start_cpu_window(tl, h_act, lk, use, m.tier_rows);
+        // The card's share of the experts.  The two branches are the flat path's own (moe_apply): the FP4 products for
+        // a chunk-sized tile, and the CPU-quantised products for a small one.  Only the experts' ADDRESSES differ: the
+        // flat path has one allocation for all of them, the tier one address each.
+        if (n < kMoeGrouped) {
+            // a small tile: the CPU-quantised products, with each expert at its own address
+            kernels::moe::Experts ex{L.experts, blob_bytes, E, H, F};
+            ex.blobs = blobs;
+            kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
+            kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
+            kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else {
+        // the grouped products over the experts the card holds: the pairs by expert, the blocks, the products
+        namespace fp4 = prefill::fp4;
+        const int pairs = n * K;
+        kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+        fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
+        fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
+        // A fetched expert's blob is still being copied in: the products must go out behind those copies, or they
+        // would read a half-written blob.  The copies are on the stream, so awaiting them here orders the products
+        // behind them.  glm5next (src/models/glm5next/forward.cpp) splits its card's share into a held plan and a
+        // fetched plan for the same reason; the dense stack's products are one launch over all the experts, so the
+        // wait stands in for the split.
+        if (n_fetched) tier->await_fetch(s);
+        fp4::Product p;
+        p.blobs = blobs;
+        p.stride = blob_bytes;
+        p.blk_off = ms.blk_off;
+        p.blocks = fp4::max_blocks(pairs, E);
+        p.n = E;
+        p.w_rows = 2 * F;
+        p.w_cols = H;
+        p.a4 = ms.a4x;
+        p.gs = ms.gsx;
+        p.bounds = ms.bounds;
+        p.ids = ms.tok;
+        p.tokens = n;
+        p.swiglu = true;
+        p.tail_off = kernels::moe::tail_offset(H, F);
+        uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.gu);
+        p.dst_f16 = h16;
+        p.ld_dst = F;
+        p.two = true;
+        fp4::run(p, s);
+        fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
+        fp4::Product d = p;
+        d.swiglu = false;
+        d.ids = nullptr;
+        d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
+        d.w_rows = H;
+        d.w_cols = F;
+        d.a4 = ms.a4h;
+        d.gs = ms.gsh;
+        d.tile_off = ms.tile_off;
+        d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);
+        d.dst = nullptr;
+        d.dst_ids = ms.dst;
+        d.ld_dst = H;
+        fp4::run(d, s);
+        if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+        kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        }
+        // the pool's rows: the experts the card did not compute
+        // glm5next's order: the pool's own work is finished, then the tier's reads land, then the reading window runs
+        // over the experts the tier is streaming in.  The reading window is NOT nested inside the pool's: an expert
+        // can be reading without the pool having any other work.
+        if (cpu) tier->finish_cpu();
+        if (reading) {
+            if (!tier->await_reads(m.tier_err)) return;
+            tier->start_cpu_window(tl, h_act, lk, use, m.tier_rows, /*reading=*/true);
+            tier->finish_cpu();
+        }
+        // the pool's rows add to the residual: the picks it computed, at their slots, with their weights.  The weights
+        // are on the card (the router's), so the pool's picks carry their weight across with them.
+        if (cpu || reading) {
+            const uint8_t* wgt_stage = stage + m.tier_stage_bytes - wgt_bytes;
+            if (cudaMemcpyAsync(const_cast<uint8_t*>(wgt_stage), ms.wgt, wgt_bytes, cudaMemcpyDeviceToHost, s) !=
+                cudaSuccess)
+                return;
+            if (cudaStreamSynchronize(s) != cudaSuccess) return;
+            const float* h_wgt = reinterpret_cast<const float*>(wgt_stage);
+            // The pick of each row the pool computed: its slot in the tile (t * n_used + k).  The arrays are DEVICE
+            // memory, so they are filled on the host and copied over.
+            int32_t* pick = m.tier_h_pick;
+            int32_t* mask = m.tier_h_mask;
+            int n_pick = 0;
+            const int max_pick = core::ExpertTier::kMaxK * core::ExpertTier::kMaxWindow;
+            for (int i = 0; i < nu; ++i) {
+                const bool pooled = !lk.dev[i] && !lk.peer[i] && !lk.dropped[i];
+                if (!pooled) continue;
+                for (int j = 0; j < use[i].nt; ++j) {
+                    if (n_pick >= max_pick) break;
+                    pick[n_pick] = use[i].row[j];
+                    mask[n_pick] = 1;
+                    ++n_pick;
+                }
+            }
+            if (n_pick > 0) {
+                // the pool's rows are in the pinned block, in the pool's own row order: the pick's row
+                float* rows = m.tier_rows;
+                // the rows the pool wrote are at rows[pick * n_embd], so the card's read of them is a plain copy
+                if (cudaHostGetDevicePointer((void**) &rows, m.tier_rows, 0) != cudaSuccess) rows = m.tier_rows;
+                // the weights the picks carry, on the host
+                float* h_pw = m.tier_h_w;
+                for (int j = 0; j < n_pick; ++j) h_pw[j] = h_wgt[pick[j]];
+                if (cudaMemcpy(m.tier_pick, pick, (size_t) n_pick * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return;
+                if (cudaMemcpy(m.tier_mask, mask, (size_t) n_pick * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return;
+                if (cudaMemcpy(m.tier_w, h_pw, (size_t) n_pick * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return;
+                kernels::moe::combine_pool(resid + (size_t) t0 * H, rows, m.tier_w, m.tier_pick, m.tier_mask, n_pick, n, H, K, s);
+                // the experts the pool computed are promoted to the card, so the next window finds them there
+                tier->promote(tl, lk);
+                tier->mark_gap(s);   // the promotions' copies start behind the sum
+            }
+        }
+    }
+}
+
+void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s,
+               cudaEvent_t shared_ready = nullptr) {
+    namespace mmq = prefill::mmq;
+    const Geometry& g = m.g;
+    MoeScratch& ms = m.moe;
+    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
+    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
+    // With a tier, the experts are not one flat allocation: each is at its own address (the VRAM tier, the second card or
+    // the host tier), so the layer's experts are addressed one by one.  The pointer array is the tier's per-expert
+    // address, in the layer's expert numbers.
+    if (m.tier) {
+        moe_apply_tier(m, L, resid, xn, shared, T, s, shared_ready);
+        return;
+    }
+    for (int t0 = 0; t0 < T; t0 += m.moe_tile) {
+        const int n = std::min(m.moe_tile, T - t0);
+        const float* x = xn + (size_t) t0 * H;
+        if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
+        else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
+        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
+        if (n >= kMoeGrouped) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+            namespace fp4 = prefill::fp4;
+            const int pairs = n * K;
+            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
+            fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
+            fp4::Product p;
+            p.base = L.experts;
+            p.stride = ex.blob;
+            p.blk_off = ms.blk_off;
+            p.blocks = fp4::max_blocks(pairs, E);
+            p.n = E;
+            p.w_rows = 2 * F;
+            p.w_cols = H;
+            p.a4 = ms.a4x;
+            p.gs = ms.gsx;
+            p.bounds = ms.bounds;
+            p.ids = ms.tok;
+            p.tokens = n;
+            p.swiglu = true;   // each NVFP4 blob ends in its {s_gate, s_up, s_down, 0}: the SwiGLU applies them
+            p.tail_off = kernels::moe::tail_offset(H, F);
+            uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.gu);
+            p.dst_f16 = h16;
+            p.ld_dst = F;
+            p.two = true;
+            fp4::run(p, s);
+            fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
+            fp4::Product d = p;
+            d.swiglu = false;
+            d.ids = nullptr;
+            d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
+            d.w_rows = H;
+            d.w_cols = F;
+            d.a4 = ms.a4h;
+            d.gs = ms.gsh;
+            d.tile_off = ms.tile_off;
+            d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);   // the pairs' rows as FP16, half the traffic of the combine's reads
+            d.dst = nullptr;
+            d.dst_ids = ms.dst;
+            d.ld_dst = H;
+            fp4::run(d, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else {
+            kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
+            kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
+            kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        }
+    }
+}
+
+void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int H = g.n_embd;
+    if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
+        const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
+        cudaEventRecord(m.ffn_fork, s);
+        cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
+        {
+            kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
+            prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
+            prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
+        }
+        cudaEventRecord(m.ffn_join, m.ffn_side);
+        moe_apply(m, L, b.x, b.xn, b.tmp, T, s, m.ffn_join);
+        return;
+    }
+    const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
+    const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
+    if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
+        prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, nullptr, T, s, b.hq);
+        prod_add(m, L.down, b.hq, b.x, T, s);
+        return;
+    }
+    prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, b.h, T, s);
+    prod_add(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), b.x, T, s);
+}
+
+// ---- prompt chunk layers: the residual rows are m.cs.x
+
+bool all_of(int type, std::initializer_list<const Linear*> ls) {
+    for (const Linear* l : ls)
+        if (l->type != type) return false;
+    return true;
+}
+bool all_f8(std::initializer_list<const Linear*> ls) { return all_of(kTypeF8, ls); }
+bool all_nvfp4(std::initializer_list<const Linear*> ls) { return all_of(kTypeNvfp4Planes, ls); }
+prefill::fp8::Segment f8_seg(const Linear& l, void* dst) { return {(const uint8_t*) l.w, l.rows, l.scale, dst, l.rows}; }
+
+// The prompt chunk's residual stream: BF16 rows in ChunkScratch::x's buffer; its activations between the F8 / NVFP4
+// products and the GDN and attention kernels are BF16 too (a model on other matrix types keeps FP32 activations).
+uint16_t* residual(ChunkScratch& b) { return reinterpret_cast<uint16_t*>(b.x); }
+uint16_t* bf(float* p) { return reinterpret_cast<uint16_t*>(p); }
+
+// x += W . a for an F8 output projection whose input rows its producer already rounded into b.xq
+void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStream_t s) {
+    prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, m.cs.xq, T, residual(m.cs), l.rows,
+                       prefill::fp8::Epilogue::AddBf16, s);
+}
+// x += W . a for a chunk's output projection on other matrix types (FP32 a): F8 and NVFP4 planes add into the BF16
+// residual in their epilogue (in fp32, rounded once), others through tmp
+void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s) {
+    ChunkScratch& b = m.cs;
+    chunk_act(m, a, l.type, cols, T, s);
+    if (l.type == kTypeF8) {
+        chunk_residual_f8(m, l, T, s);
+        return;
+    }
+    if (l.type == kTypeNvfp4Planes) {
+        prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
+        return;
+    }
+    gemm(m, l, b.tmp, T, s);
+    kernels::add_scaled(residual(b), b.tmp, post_scale(l), (int64_t) T * l.rows, s);
+}
+// x += W . a for an NVFP4 planes output projection of BF16 rows a whose producer gave each row's largest |value| (rowmax)
+void chunk_residual_fp4(Model& m, const Linear& l, const uint16_t* a, const float* rowmax, int64_t cols, int T, cudaStream_t s) {
+    ChunkScratch& b = m.cs;
+    prefill::fp4_dense::quantize_amax(a, rowmax, T, cols, cols, b.a4, b.gs, s);
+    prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
+}
+
+// K/V streaming, a prompt chunk: an attention layer reads its far cells from the model's VRAM stage instead of host
+// memory, one bus copy per layer and chunk rather than one per query tile.  The cells earlier chunks wrote go there on
+// the stage stream while the layers before it run (stage_prefetch, once the previous attention layer is done with the
+// stage); the chunk's own far cells follow its cache write (stage_far).
+
+// rows [r0, r1) of a far region, host to stage, on s
+void stage_rows(Model& m, const kernels::KvFar& far_kv, int64_t r0, int64_t r1, cudaStream_t s) {
+    if (r1 <= r0) return;
+    const kernels::KvFar& st = m.stage;
+    const size_t row = (size_t) m.g.n_kv * m.g.head_dim, o = (size_t) r0 * row, n = (size_t) (r1 - r0) * row;
+    if (far_kv.q8.k) {
+        cudaMemcpyAsync(st.q8.k + o, far_kv.q8.k + o, n, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(st.q8.v + o, far_kv.q8.v + o, n, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(st.q8.ks + o / 64, far_kv.q8.ks + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(st.q8.vs + o / 64, far_kv.q8.vs + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
+    } else {
+        cudaMemcpyAsync(st.k + o, far_kv.k + o, n * 2, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(st.v + o, far_kv.v + o, n * 2, cudaMemcpyHostToDevice, s);
+    }
+}
+
+// the far cells below `pos` (earlier chunks') to the stage on the stage stream, after what s has queued
+void stage_prefetch(Model& m, const kernels::KvFar& far_kv, int64_t pos, cudaStream_t s) {
+    if (pos <= far_kv.at) return;
+    cudaEventRecord(m.stage_free, s);
+    cudaStreamWaitEvent(m.stage_side, m.stage_free, 0);
+    stage_rows(m, far_kv, 0, pos - far_kv.at, m.stage_side);
+    cudaEventRecord(m.stage_ready, m.stage_side);
+}
+
+// the cells a chunk at pos.. of T rows reads: `far` itself when they are all on the card, else the stage, completed with
+// the chunk's own far cells (after its cache write) once the prefetch is in
+kernels::KvFar stage_far(Model& m, const kernels::KvFar& far_kv, int64_t pos, int T, cudaStream_t s) {
+    if (pos + T <= far_kv.at) return far_kv;
+    if (pos > far_kv.at) cudaStreamWaitEvent(s, m.stage_ready, 0);
+    stage_rows(m, far_kv, std::max<int64_t>(0, pos - far_kv.at), pos + T - far_kv.at, s);
+    return m.stage;
+}
+
+// An NVFP4 cache's prompt chunk reads through the int8 kernel: the layer's cells so far rounded to int8 in the model's
+// copy (an int8 cache or an fp16 one as it is).
+kernels::KvInt8 prompt_cells(Model& m, const kernels::KvInt8& q8, int64_t cells, cudaStream_t s) {
+    if (!q8.fp4) return q8;
+    kernels::kv4_to_int8(q8, m.kv8, cells, m.g.n_kv, s);
+    return m.kv8;
+}
+
+// `cells_only`: nothing reads the layer's rows (a chunk's last layer), so only its K and V cells are made: the same k
+// and v products and the same cache write, without the queries, the attention and the output projection.  `far`: a
+// streamed cache's far cells (the chunk's rows are written there and read from the stage; stage_prefetch has run).
+void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
+                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {}) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const int H = g.n_embd, AQ = g.n_head * g.head_dim;
+    const bool f8 = all_f8({&L.q, &L.k, &L.v, &L.o}), nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o});
+    if (f8 || nvfp4) {
+        // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
+        // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
+        const auto product = [&](const Linear& l, float* dst) {
+            prefill::fp4_dense::product_bf16(l.w, l.scale, l.rows, H, b.a4, b.gs, T, bf(dst), l.rows, s);
+        };
+        if (f8) prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, nullptr, s);
+        else prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
+        if (cells_only) {
+            if (f8) {
+                const prefill::fp8::Segment seg[2] = {f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
+                prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
+            } else {
+                product(L.k, b.k);
+                product(L.v, b.v);
+            }
+            kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr,
+                                          pos, s, q8, kc, vc, far_kv);
+            return;
+        }
+        if (f8) {
+            const prefill::fp8::Segment seg[3] = {f8_seg(L.q, b.qfull), f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
+            prefill::fp8::gemm_segmented(seg, 3, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
+        } else {
+            product(L.q, b.qfull);
+            product(L.k, b.k);
+            product(L.v, b.v);
+        }
+        kernels::attn_qk_prepare_bf16(bf(b.qfull), bf(b.k), bf(b.v), L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv,
+                                      bf(b.qo), pos, s, q8, kc, vc, far_kv);
+        const kernels::KvFar read = stage_far(m, far_kv, pos, T, s);
+        const size_t split = kernels::gqa_prompt_split_floats(kChunk, g.n_head, kAttnSplits);
+        uint8_t* e4 = (uint8_t*) b.xq;
+        float* e4s = prefill::fp8::act_scales(b.xq, T, AQ);
+        if (q8.k) {   // BF16 queries and output rows
+            const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
+            kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
+            dump_attn_q(m, "chk", b.qo, T, pos, s);
+            {
+                static int layer_no = 0;
+                dump_kv_cells(m, "chk", layer_no++, q8, kc, vc, 16, g.n_kv, g.head_dim, s);
+            }
+            if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
+            if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
+            else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+        } else {      // an fp16 cache's prompt kernel reads FP32 queries (the gate's BF16 rows reuse their buffer)
+            kernels::to_f32(bf(b.qo), b.ag, (int64_t) T * AQ, s);
+            kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read);
+            if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+            if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
+            else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+        }
+        if (f8) chunk_residual_f8(m, L.o, T, s);
+        else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
+        return;
+    }
+    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    if (cells_only) {
+        chunk_act(m, b.xn, L.k.type, H, T, s);
+        gemm(m, L.k, b.k, T, s);
+        if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
+        gemm(m, L.v, b.v, T, s);
+        kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
+                                 256, true, 0, nullptr, q8, far_kv);
+        return;
+    }
+    chunk_act(m, b.xn, L.q.type, H, T, s);
+    gemm(m, L.q, b.qfull, T, s);
+    if (L.k.type != L.q.type) chunk_act(m, b.xn, L.k.type, H, T, s);
+    gemm(m, L.k, b.k, T, s);
+    if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
+    gemm(m, L.v, b.v, T, s);
+    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
+                             pos, s, 256, true, 0, nullptr, q8, far_kv);
+    if (getenv("BASALT_DEBUG_CELL_BASE")) {
+        // the prompt path's rows: the positions they carry (b.pos) and the cell they are written to (pos)
+        int32_t p0 = -1;
+        cudaMemcpy(&p0, b.pos, sizeof p0, cudaMemcpyDeviceToHost);
+        basalt::log::info("basalt", "prompt chunk: the rows' positions start at %d, the cells at %lld (T=%d)",
+                          (int) p0, (long long) pos, (int) T);
+    }
+    kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
+                             kernels::gqa_prompt_split_floats(kChunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+    dump_attn_q(m, "chk", b.qo, T, pos, s);
+    if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+    dump_attn_q(m, "chk", b.qo, T, pos, s);
+    {
+        static int layer_no = 0;
+        dump_kv_cells(m, "chk", layer_no++, q8, kc, vc, 16, g.n_kv, g.head_dim, s);
+    }
+    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
+    chunk_residual(m, L.o, b.ag, AQ, T, s);
+}
+
+void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const int H = g.n_embd, VD = g.value_width(), HV = g.gdn_v_heads;
+    float* state = st.gdn + (size_t) gi * st.gdn_floats;
+    float* hist = state + (size_t) g.gdn_state * HV * g.gdn_state;
+    const bool f8 = all_f8({&L.qkv, &L.z, &L.out}), nvfp4 = all_nvfp4({&L.qkv, &L.z, &L.out});
+    if (f8 || nvfp4) {
+        // the norm in the quantizer (the normed rows kept for a/b, BF16), the qkv and z products BF16 out (F8: one product),
+        // the conv and the recurrence on BF16 rows, the closing norm straight to E4M3 for an F8 out, else to BF16 rows with
+        // each row's amax, read once by out's FP4 quantizer
+        if (f8) {
+            prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, bf(b.xn), s);
+            const prefill::fp8::Segment seg[2] = {f8_seg(L.qkv, b.qkv), f8_seg(L.z, b.z)};
+            prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
+        } else {
+            prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, bf(b.xn), s);
+            prefill::fp4_dense::product_bf16(L.qkv.w, L.qkv.scale, L.qkv.rows, H, b.a4, b.gs, T, bf(b.qkv), L.qkv.rows, s);
+            prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
+        }
+        kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
+        kernels::gdn_conv(hist, bf(b.qkv), L.conv, bf(b.hc), T, s, HV);
+        if (f8) {
+            kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
+                                         (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
+            chunk_residual_f8(m, L.out, T, s);
+            return;
+        }
+        kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
+                                     nullptr, nullptr, bf(b.yn), b.hmax, HV);
+        chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
+        return;
+    }
+    {
+        kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+        chunk_act(m, b.xn, L.qkv.type, H, T, s);
+        gemm(m, L.qkv, b.qkv, T, s);
+        if (L.z.type != L.qkv.type) chunk_act(m, b.xn, L.z.type, H, T, s);
+        gemm(m, L.z, b.z, T, s);
+    }
+    kernels::gdn_gating_proj(b.xn, L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
+    kernels::gdn_conv(hist, b.qkv, L.conv, b.hc, T, s, HV);
+    kernels::gdn_recurrence(state, b.hc, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
+    chunk_residual(m, L.out, b.yn, VD, T, s);
+}
+
+
+void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const int H = g.n_embd;
+    if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
+        kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+        chunk_act(m, b.xn, L.gate.type, H, T, s);
+        gemm(m, L.gate, b.g, T, s);
+        if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
+        gemm(m, L.up, b.u, T, s);
+        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
+        chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
+        gemm(m, L.down, b.tmp, T, s);
+        if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
+        moe_apply(m, L, residual(b), b.xn, b.tmp, T, s);
+        return;
+    }
+    if (all_nvfp4({&L.gate, &L.up, &L.down})) {
+        // NVFP4 planes: the norm in the quantizer, W4A4 on the TMA products, gate and up as one SwiGLU product, the residual
+        // added by down's; H is BF16 (in b.h's buffer), read once by its quantizer
+        uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
+        prefill::fp4_dense::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
+        prefill::fp4_dense::swiglu(L.gate.w, L.up.w, L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, T, h16, g.n_ff, s,
+                                   b.hmax);
+        prefill::fp4_dense::quantize_amax(h16, b.hmax, T, g.n_ff, g.n_ff, b.a4, b.gs, s);
+        prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
+        return;
+    }
+    if (all_f8({&L.gate, &L.up, &L.down})) {
+        // FP8: the norm in the quantizer, gate and up as one segmented product (scales applied), down added directly into residual
+        prefill::fp8::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.xq, nullptr, s);
+        const prefill::fp8::Segment seg[2] = {f8_seg(L.gate, b.g), f8_seg(L.up, b.u)};
+        prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::Store, s);
+        kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, b.h, T, g.n_ff, g.n_ff, s);
+        prefill::fp8::quantize(b.h, T, g.n_ff, g.n_ff, b.xq, s);
+        chunk_residual_f8(m, L.down, T, s);
+        return;
+    }
+    kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+    chunk_act(m, b.xn, L.gate.type, H, T, s);
+    gemm(m, L.gate, b.g, T, s);
+    if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
+    gemm(m, L.up, b.u, T, s);
+    kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
+    chunk_residual(m, L.down, b.h, g.n_ff, T, s);
+}
+
+// The block drafter's rope: plain positions over the whole head.
+kernels::RopeSpec block_rope(const BlockDrafter& bd) {
+    kernels::RopeSpec r;
+    r.rot = bd.head_dim;
+    r.theta = bd.theta;
+    return r;
+}
+
+// The drafter's input rows: cat[t] = [norm_e(embedding) | norm_h(hidden)] into x via fc (window or chunk scratch).
+void mtp_input(Model& m, const float* emb, const float* hid, float* cat, int n, cudaStream_t s) {
+    const Geometry& g = m.g;
+    const Mtp& d = m.w.mtp;
+    const int H = g.n_embd;
+    kernels::rms_norm_rows(emb, d.norm_e, cat, n, H, g.eps, s, 2 * H);
+    kernels::rms_norm_rows(hid, d.norm_h, cat + H, n, H, g.eps, s, 2 * H);
+}
+
+}  // namespace
+
+void commit_window(Model& m, SessionState& st, int n, cudaStream_t s) {
+    const Geometry& g = m.g;
+    const int C = g.conv_channels();
+    if (m.n_gdn == 0 || n <= 0) return;
+    cudaMemcpyAsync(st.n_keep, &n, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    kernels::GdnCommitLayers a;
+    a.state = st.gdn;
+    a.h = st.rec_h;
+    a.qkv = st.rec_qkv;
+    a.gate = st.rec_gate;
+    a.beta = st.rec_beta;
+    a.state_stride = st.gdn_floats;
+    a.h_stride = (size_t) kWindow * C;
+    a.gb_stride = (size_t) kWindow * g.gdn_v_heads;
+    a.C = C;
+    a.h_k = g.gdn_k_heads;
+    a.h_v = g.gdn_v_heads;
+    a.n_layers = m.n_gdn;
+    a.n_keep = st.n_keep;
+    kernels::gdn_commit_layers(a, s, 64, n);
+}
+
+namespace {
+
+// The block drafter's features of target layer j: its rows (`rows16`, the BF16 residual after it) through its block of the
+// projection into `dacc` (j == 0 writes it, later ones add).
+void win_tap(Model& m, size_t j, const uint16_t* rows16, float* dacc, int T, cudaStream_t s) {
+    const Linear& fc = m.bd_dec.fc[j];
+    const void* xq = rows16;
+    if (!on_wg(fc.type)) {
+        kernels::to_f32(rows16, m.ws.tmp, (int64_t) T * fc.cols, s);
+        xq = wact(m, m.ws.tmp, fc.type, fc.cols, T, s);
+    }
+    prod(m, fc, xq, j == 0 ? dacc : m.ws.tmp, T, s);
+    if (j > 0) kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
+}
+
+// A window's layers [m.lb, m.le) of `rows` rows in m.ws.x, the drafter's features of its target layers into `dacc`; on a layer
+// split, each card takes the residual from the card before it and hands its own to the next (SplitHand).  A middle card
+// waits for the card after it and splices that card's rows into the hand the card before it is waiting on.  `layer` runs
+// one layer.
+template <class LayerFn>
+void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const SplitHand* h = m.hand;
+    const int64_t half = (int64_t) rows * g.n_embd / 2;   // the rows' BF16 values, as floats for the mapped copies
+    const size_t slot = (size_t) kBatch * g.n_embd;
+    const BlockDrafter& bd = m.bd_dec;
+    const bool block = m.o.drafter == Drafter::Block;
+    if (m.lb > 0) {
+        kernels::wait_flag_ge(h->flag, 1, s);
+        kernels::copy_from_mapped((float*) b.x, (const float*) h->fwd, half, s);
+    }
+    size_t next_target = 0, next_tap = 0;
+    for (int il = m.lb; il < m.le; ++il) {
+        layer(il);
+        if (block && next_target < bd.target_layers.size() && bd.target_layers[next_target] == il) win_tap(m, next_target++, b.x, dacc, rows, s);
+        if (m.lb > 0 && next_tap < h->taps.size() && h->taps[next_tap] == il)
+            kernels::copy_from_mapped((float*) (h->ret + (1 + next_tap++) * slot), (const float*) b.x, half, s);
+    }
+    if (m.lb > 0 && m.split) {   // a middle card: the next card's rows, then its taps into the remaining slots of this hand
+        const SplitHand* down = m.split_model->hand;
+        kernels::copy_from_mapped((float*) down->fwd, (const float*) b.x, half, s);
+        kernels::signal_flag(down->flag, 1, s);
+        kernels::wait_flag_ge(down->flag + 1, 1, s);
+        kernels::copy_from_mapped((float*) b.x, (const float*) down->ret, half, s);
+        for (size_t q = 0; q < down->taps.size(); ++q)
+            kernels::copy_from_mapped((float*) (h->ret + (1 + next_tap + q) * slot), (const float*) (down->ret + (1 + q) * slot), half, s);
+    }
+    if (m.lb > 0) {   // the card after the main one: its last rows back
+        kernels::copy_from_mapped((float*) h->ret, (const float*) b.x, half, s);
+        kernels::signal_flag(h->flag + 1, 1, s);
+    } else if (h) {   // the main card: on to the second card, then its rows back and the features of its target layers
+        kernels::copy_from_mapped((float*) h->fwd, (const float*) b.x, half, s);
+        kernels::signal_flag(h->flag, 1, s);
+        kernels::wait_flag_ge(h->flag + 1, 1, s);
+        kernels::copy_from_mapped((float*) b.x, (const float*) h->ret, half, s);
+        for (size_t q = 0; block && q < h->taps.size(); ++q) {
+            kernels::copy_from_mapped((float*) b.hq, (const float*) (h->ret + (1 + q) * slot), half, s);
+            win_tap(m, h->first_tap + q, (const uint16_t*) b.hq, dacc, rows, s);
+        }
+    }
+}
+
+// The window's work on the device, all of it from device inputs (tokens, positions, rows, first cell), so it can be
+// captured once per row count and replayed at any position.
+// The window's rows (the decode's) after one layer: the residual, so the decode row can be compared
+// with the prompt's rows layer by layer.
+void dump_window_layer(Model& m, int layer, int T, int64_t pos, cudaStream_t s) {
+    const int H = m.g.n_embd;
+    // the window's token ids: what the decode embedded.  A wrong id here is a wrong embedding.
+    if (layer == 0) {
+        std::vector<int32_t> tk((size_t) T);
+        cudaMemcpy(tk.data(), m.ws.tok, tk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t) {
+            const std::string tp = m.o.diag_dump + "/t." + std::to_string(pos + t) + ".txt";
+            if (FILE* f = std::fopen(tp.c_str(), "wb")) {
+                std::fprintf(f, "%d\n", (int) tk[(size_t) t]);
+                std::fclose(f);
+            }
+        }
+    }
+    std::vector<uint16_t> xb((size_t) T * H);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(xb.data(), m.ws.x, xb.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        const std::string path = m.o.diag_dump + "/w." + std::to_string(pos + t) + "." +
+                                 std::to_string(layer) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(xb.data() + (size_t) t * H, sizeof(uint16_t), H, f);
+            std::fclose(f);
+        }
+    }
+}
+
+// The window's rows (the decode's): the residual the head reads, written AFTER the window's
+// launch and OUTSIDE any graph capture (a host readback inside a capture makes the capture fail).
+void dump_window_rows(Model& m, int T, int64_t pos, cudaStream_t s) {
+    if (m.o.diag_dump.empty()) return;
+    const int H = m.g.n_embd;
+    std::vector<uint16_t> xb((size_t) T * H);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(xb.data(), m.ws.x, xb.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        const std::string path = m.o.diag_dump + "/w." + std::to_string(pos + t) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(xb.data() + (size_t) t * H, sizeof(uint16_t), H, f);
+            std::fclose(f);
+        }
+    }
+}
+
+void window_body(Model& m, SessionState& st, int T, int64_t pos) {
+    const Geometry& g = m.g;
+    const Weights& w = m.wd;
+    WindowScratch& b = m.ws;
+    const cudaStream_t s = st.stream;
+    const int H = g.n_embd;
+    kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
+    if (m.lb == 0) embed_rows(m, b.tok, T, s, pos);
+    window_layers(m, T, st.dacc, [&](int il) {
+        const Layer& L = w.layers[(size_t) il];
+        if (L.kind == Mixer::Gdn) {
+            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
+        } else {
+            const int ai = m.attn_index[(size_t) il];
+            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai]);
+        }
+        win_ffn(m, L, T, s);
+        // --diag-dump: the window's rows after each layer, so the decode row can be compared with the
+        // prompt's rows layer by layer.  A tiered model's window is launched, never captured, so a
+        // host readback here is safe (a capture would fail on the sync).
+        if (!m.o.diag_dump.empty()) dump_window_layer(m, il, T, pos, s);
+    }, s);
+    if (m.lb > 0) return;   // the second card of a split has no head
+    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
+    prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
+    if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
+}
+
+}  // namespace
+
+namespace {
+
+// One card's window: its inputs uploaded, then its graph for T rows (the first window of T rows runs as launched, then is
+// captured for the next ones).  `tokens` null: the card takes its rows from the other (a split's second card).
+bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3, std::string& err) {
+    WindowScratch& b = m.ws;
+    const cudaStream_t s = st.stream;
+    auto cuda_fail = [&](const char* what, cudaError_t e) {
+        err = std::string(what) + ": " + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        return false;
+    };
+    if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
+    const int32_t bounds[2] = {0, T}, first[2] = {(int32_t) pos, 0};
+    cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
+    if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
+    st.alt_ready = T == 1 && st.gdn_alt != nullptr;
+    cudaGraphExec_t& wg = st.wg[st.gdn != st.gdn_first ? 1 : 0][T];
+    if (wg) {
+        if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
+        return cuda_ok("dense window", err);
+    }
+    // The first window of T rows runs as launched, then is captured for the next ones.  A layer split's window waits on the
+    // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
+    // the card to idle) while a wait holds the card.
+    const bool split = m.hand != nullptr;
+>>>>>>> b4b57fe7
     // A tier's window reads its picks back to the host (the CPU pool computes the experts the card does not hold),
     // and a host readback cannot be captured: the capture fails on the sync and the error surfaces later, at an
     // unrelated kernel.  So a tiered model's window is launched, not captured.
@@ -567,6 +1451,12 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
     kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s);
     const bool k5 = ai >= 0 && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
     const bool gated = on_wg(L.o.type) && !k5;
+    {
+        static int layer_no = 0;
+        SessionState& st0 = *segs[0].st;
+        dump_kv_cells(m, "win", layer_no++, st0.kq[(size_t) ai], st0.kc[(size_t) ai], st0.vc[(size_t) ai], 16, g.n_kv,
+                      g.head_dim, s);
+    }
     kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
                                   gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
     dump_attn_q(m, "win", b.qo, rows, segs[0].pos, s);
