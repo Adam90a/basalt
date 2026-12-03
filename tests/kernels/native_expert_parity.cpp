@@ -73,7 +73,9 @@ inline double swiglu_stable(double g, double u) {
 
 namespace {
 constexpr int NT = 3, E = 7;
-constexpr int64_t H = 2560, FF = 640;
+// The shape the run asks for.  NOT constexpr: the --experts mode sets them from the pack, and every call site
+// below uses these - so a run at a shape other than the default must not compare against the default's width.
+int64_t H = 2560, FF = 640;
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
@@ -635,6 +637,21 @@ int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob,
     }
     std::printf("          nvfp4 %s multi-token vs ggml dot: %zu token-rowsets, %zu differ  %s\n", isa, total, diff,
                 diff == 0 ? "bitwise ok" : "FAIL");
+    if (diff > 0) {   // what exactly differs: the gate/up rows or the down rows, and how
+        size_t nfin = 0, nnan = 0, nz = 0;
+        double worst_ratio = 0;
+        for (int t = 0; t < MT; ++t)
+            for (int r = 0; r < FF; ++r) {
+                const float a = f1[t][r], b = f0[t][r];
+                if (!std::isfinite(a)) { ++nnan; continue; }
+                if (a == 0.f && b != 0.f) { ++nz; continue; }
+                if (!std::isfinite(b)) continue;
+                if (b != 0.f) worst_ratio = std::max(worst_ratio, std::fabs((double) a / (double) b));
+            }
+        std::printf("            the gate/up rows: %zu not finite, %zu zero where the reference is not, the largest"
+                    " |kernel/reference| %.6g\n",
+                    nnan, nz, worst_ratio);
+    }
     // microbench: one thread, the blob cache-resident across passes
     const int it = 30;
     std::string line = std::string("          bench: nvfp4 ") + isa + " expert 1 thread, us per expert (ggml dot / multi-token):";
@@ -2183,6 +2200,8 @@ int main(int argc, char** argv) {
             fs = colon == std::string::npos ? 0 : std::atoll(file.c_str() + colon + 1);
             file = file.substr(0, at);
         }
+        H = hs;
+        FF = fs;
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, hs, fs, f, err)) {
