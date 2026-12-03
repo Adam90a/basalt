@@ -806,8 +806,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->g = g;
     m->w = w;
     m->o = o;
-<<<<<<< HEAD
-=======
     // The routed experts' tier, when the adapter found they do not fit on the card.  It opens HERE, in the plan phase:
     // the tier queues its experts' reads in the load plan, and the plan is executed once, after the plan phase (the
     // start's one pass over the pack).  A tier opened after that pass would queue its reads into a plan that has
@@ -835,7 +833,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         if (!t->open(r, nullptr, *o.tier_reads, err)) return nullptr;
         m->tier = std::move(t);
     }
->>>>>>> ba64db05
     if (const std::string e = g.check(); !e.empty()) {
         err = o.arch + ": " + e;
         return nullptr;

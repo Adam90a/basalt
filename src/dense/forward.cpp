@@ -1405,7 +1405,6 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
     // the card to idle) while a wait holds the card.
     const bool split = m.hand != nullptr;
->>>>>>> b4b57fe7
     // A tier's window reads its picks back to the host (the CPU pool computes the experts the card does not hold),
     // and a host readback cannot be captured: the capture fails on the sync and the error surfaces later, at an
     // unrelated kernel.  So a tiered model's window is launched, not captured.

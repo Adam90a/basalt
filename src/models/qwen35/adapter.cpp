@@ -227,10 +227,7 @@ private:
         for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
-                                       req.diag_mtp_drafter, req.diag_dump);
-=======
                                        req.diag_mtp_drafter, req.diag_dump, req.diag_tier_frozen);
->>>>>>> ba64db05
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";

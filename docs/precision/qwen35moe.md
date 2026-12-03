@@ -1,7 +1,8 @@
-# Qwen3.6-35B-A3B precision
+# The `qwen35moe` architecture's precision
 
-What the `qwen35moe` model computes in, where it rounds, and how far that is from the BF16 model. The method:
-[how quality is measured](quality-suite.md); the numbers are on the [model's page](qwen36-35b-a3b.md#quality-against-bf16).
+What the `qwen35moe` models compute in, where they round, and how far that is from the BF16
+model. The method: [how quality is measured](quality-suite.md). The models: [Qwen3.6-35B-A3B](qwen36-35b-a3b.md),
+[Ornith-1.5-35B-A3B](../models/ornith-35b-a3b.md), [Ornith-1.5-122B](../models/ornith-122b.md).
 
 ## Weights
 
@@ -13,6 +14,9 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 | Output head | F8_E4M3 rows with an FP32 scale per row |
 | Token embedding, norms | BF16, FP32 |
 | MTP layer | the base model's (drafting only: it cannot change output) |
+
+The experts' blob grows with the expert's width, so the same code holds a 1.69 MiB blob for the
+35B-A3B's experts and a 5.06 MiB one for the 122B's. The arithmetic is the same in both.
 
 ## Where the experts round
 
@@ -30,6 +34,19 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 - A token's output rows do not depend on the other tokens in the chunk: for the same tokens, a batch of 4,096 and a batch of 2,048
   give the same bits.
 
+## The expert tier
+
+A model whose experts do not fit the card runs them on the expert tier, and the tier's CPU pool
+computes the experts it does not hold on the card. What the tier leaves the machine free is on the
+[memory floors](../running.md#memory-floors) page. The pool reads the same
+NVFP4 blob and runs the same products, so the rounding above is the pool's rounding too: an expert
+computed on the card and the same expert computed in the pool differ only by where the rows were
+read from.
+
+The placement must not change the answer. The engine's own check of that is the tier's parity test,
+which runs the same prompt with the experts on the card, in host RAM and read from the file, and
+compares the output rows.
+
 ## Measured error
 
 Real experts from the first layer, random tokens routed as in a chunk, against a double-precision reference (dequantize the blob,
@@ -44,3 +61,9 @@ The FP4 path is noisier per product than the decode path. The quality suite's co
 so its scores include it.
 
 Rounding to one FP4 term instead of two is not used: it is no faster here and it loses quality.
+
+## Not measured
+
+The quality suite against a BF16 reference for the two Ornith models: no reference pack for either.
+The measured error above is against the double-precision reference, which bounds the arithmetic and
+not the pack's own quantization choices.

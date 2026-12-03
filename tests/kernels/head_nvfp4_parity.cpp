@@ -38,7 +38,6 @@ using basalt::TensorInfo;
 
 namespace {
 
-const char* kPack = "/mnt/storage/ornith/Ornith-1.5-122B-NVFP4.basalt";
 
 float e4m3(uint8_t b) {
     __nv_fp8_e4m3 v;
@@ -134,7 +133,12 @@ bool open_head(Head& h) {
 
 int main(int argc, char** argv) {
     const int T = argc > 1 ? std::atoi(argv[1]) : 1;
-    std::printf("=== the 122B's LM head: NVFP4 planes, K=%lld, N=%lld, T=%d ===\n", (long long) 0, (long long) 0, T);
+    const char* pack = argc > 2 ? argv[2] : nullptr;
+    if (pack == nullptr) {
+        std::printf("the pack to read: give it as the second argument\n");
+        return 0;
+    }
+    std::printf("=== the LM head: NVFP4 planes, K=%lld, N=%lld, T=%d ===\n", (long long) 0, (long long) 0, T);
     Head h;
     if (!open_head(h)) return 1;
     std::printf("  the head: %lld x %lld, the norm: %zu weights, the tensor scale: %g\n", (long long) h.rows,
