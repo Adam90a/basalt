@@ -85,6 +85,24 @@ const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int ty
 
 // --diag-dump: the embedding kernel's RAW output (the FP32 rows it wrote), so the prompt's and the
 // decode's embedding of the same token can be compared directly.
+
+// --diag-dump: the attention's q row, so the decode's row can be compared with the prompt's row at
+// the same position - the same token, the same position, the same cells: the q must be identical.
+void dump_attn_q(Model& m, const char* tag, const float* q, int T, int64_t pos, cudaStream_t s) {
+    if (m.o.diag_dump.empty()) return;
+    const int AQ = m.g.n_head * m.g.head_dim;
+    std::vector<float> qf((size_t) T * AQ);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(qf.data(), q, qf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        const std::string qp = m.o.diag_dump + "/q." + std::string(tag) + "." + std::to_string(pos + t) + ".bin";
+        if (FILE* f = std::fopen(qp.c_str(), "wb")) {
+            std::fwrite(qf.data() + (size_t) t * AQ, sizeof(float), AQ, f);
+            std::fclose(f);
+        }
+    }
+}
+
 void dump_embedding_rows(Model& m, const char* tag, const float* rows, int T, int64_t pos, cudaStream_t s) {
     if (m.o.diag_dump.empty()) return;
     const int H = m.g.n_embd;
@@ -335,7 +353,8 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const bool k5 = q8.k8v5;
     const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, cells, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
+                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv);
+    dump_attn_q(m, "win", b.qo, T, pos, s);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -598,6 +617,7 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         if (q8.k) {   // BF16 queries and output rows
             const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
             kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
+            dump_attn_q(m, "chk", b.qo, T, pos, s);
             if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
             if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
             else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
@@ -638,8 +658,10 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
                           (int) p0, (long long) pos, (int) T);
     }
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
-                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+                             kernels::gqa_prompt_split_floats(kChunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+    dump_attn_q(m, "chk", b.qo, T, pos, s);
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+    dump_attn_q(m, "chk", b.qo, T, pos, s);
     kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
     chunk_residual(m, L.o, b.ag, AQ, T, s);
 }
@@ -1073,6 +1095,7 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
     const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
                                   gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
+    dump_attn_q(m, "win", b.qo, rows, segs[0].pos, s);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
     win_attn_out(m, L, rows, s, k5);
 }
