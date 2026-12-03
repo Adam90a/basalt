@@ -82,9 +82,28 @@ const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int ty
     return wact(m, xn, type, cols, T, s);
 }
 // the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
-void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
+
+// --diag-dump: the embedding kernel's RAW output (the FP32 rows it wrote), so the prompt's and the
+// decode's embedding of the same token can be compared directly.
+void dump_embedding_rows(Model& m, const char* tag, const float* rows, int T, int64_t pos, cudaStream_t s) {
+    if (m.o.diag_dump.empty()) return;
+    const int H = m.g.n_embd;
+    std::vector<float> x((size_t) T * H);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(x.data(), rows, x.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int t = 0; t < T; ++t) {
+        const std::string path = m.o.diag_dump + "/e." + std::string(tag) + "." + std::to_string(pos + t) + ".bin";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(x.data() + (size_t) t * H, sizeof(float), H, f);
+            std::fclose(f);
+        }
+    }
+}
+
+void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s, int64_t pos = -1) {
     const int H = m.g.n_embd;
     kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, T, H, m.ws.tmp, s);
+    if (pos >= 0) dump_embedding_rows(m, "win", m.ws.tmp, T, pos, s);
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
@@ -888,7 +907,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos) {
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
-    if (m.lb == 0) embed_rows(m, b.tok, T, s);
+    if (m.lb == 0) embed_rows(m, b.tok, T, s, pos);
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
@@ -1211,6 +1230,7 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
     } else {
         cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
         kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+        dump_embedding_rows(m, "chk", b.tmp, T, pos3 ? pos3[0] : -1, s);
     }
     kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
