@@ -508,8 +508,33 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
-<<<<<<< HEAD
 =======
+    {
+        // --diag-dump: the GDN's output (the fp32 b.y the kernel writes and the bf16 b.xq the
+        // projection reads) and the packed buffer's scale, so the delivery can be checked.
+        static int layer_no = 0;
+        if (!m.o.diag_dump.empty() && layer_no < 4) {
+            const int VD = g.value_width();
+            std::vector<float> yf((size_t) T * VD);
+            std::vector<uint16_t> xq((size_t) T * VD);
+            cudaStreamSynchronize(s);
+            cudaMemcpy(yf.data(), b.y, yf.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(xq.data(), b.xq, xq.size() * 2, cudaMemcpyDeviceToHost);
+            const std::string base = m.o.diag_dump + "/gdnout." + std::to_string(layer_no);
+            if (FILE* f = std::fopen((base + ".y.bin").c_str(), "wb")) { std::fwrite(yf.data(), 4, yf.size(), f); std::fclose(f); }
+            if (FILE* f = std::fopen((base + ".xq.bin").c_str(), "wb")) { std::fwrite(xq.data(), 2, xq.size(), f); std::fclose(f); }
+            double sy = 0, sx = 0;
+            for (size_t i = 0; i < yf.size(); ++i) sy += yf[i] * (double) yf[i];
+            for (size_t i = 0; i < xq.size(); ++i) sx += (double) xq[i] * (double) xq[i];
+            const std::string f2 = base + ".txt";
+            if (FILE* f = std::fopen(f2.c_str(), "w")) {
+                std::fprintf(f, "the layer %d: the GDN's fp32 output b.y rms %.6g, the packed buffer b.xq rms %.6g\n",
+                             layer_no, std::sqrt(sy / (double) yf.size()), std::sqrt(sx / (double) xq.size()));
+                std::fclose(f);
+            }
+        }
+        ++layer_no;
+    }
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
@@ -1456,6 +1481,31 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
         SessionState& st0 = *segs[0].st;
         dump_kv_cells(m, "win", layer_no++, st0.kq[(size_t) ai], st0.kc[(size_t) ai], st0.vc[(size_t) ai], 16, g.n_kv,
                       g.head_dim, s);
+    }
+    {
+        // --diag-dump: the segments' cell bases (the device's own and the host's), and the row counts:
+        // the attention's row range comes from the DEVICE's base (row_pos0(r) = *pos_dev), so if it is not
+        // the segment's own base the row reads the wrong cells.
+        static int layer_no = 0;
+        if (!m.o.diag_dump.empty()) {
+            int32_t dev_base[8] = {0};
+            int32_t host_base[8] = {0};
+            int seg_T[8] = {0};
+            cudaStreamSynchronize(s);
+            for (int k = 0; k < S && k < 8; ++k) {
+                cudaMemcpy(&dev_base[k], batch_pos0(m) + k, sizeof(int32_t), cudaMemcpyDeviceToHost);
+                host_base[k] = (int32_t) segs[k].pos;
+                seg_T[k] = segs[k].T;
+            }
+            const std::string f = m.o.diag_dump + "/segs." + std::to_string(layer_no) + ".txt";
+            if (FILE* fh = std::fopen(f.c_str(), "w")) {
+                std::fprintf(fh, "the segments %d, the rows %d, the window's pos %lld\n", S, rows, (long long) segs[0].pos);
+                for (int k = 0; k < S && k < 8; ++k)
+                    std::fprintf(fh, "  segment %d: the device's cell base %d, the host's %d, its rows %d\n", k, dev_base[k],
+                                 host_base[k], seg_T[k]);
+                std::fclose(fh);
+            }
+        }
     }
     kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
                                   gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
