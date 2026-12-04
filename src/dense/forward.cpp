@@ -515,7 +515,7 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     win_attn_out(m, L, T, s, k5);
 }
 
-void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, int64_t pos, cudaStream_t s) {
+void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, int64_t pos, cudaStream_t s, const int32_t* tree_parent = nullptr) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
@@ -1346,7 +1346,7 @@ void dump_window_rows(Model& m, int T, int64_t pos, cudaStream_t s) {
     }
 }
 
-void window_body(Model& m, SessionState& st, int T, int64_t pos) {
+void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr) {
     const Geometry& g = m.g;
     const Weights& w = m.wd;
     WindowScratch& b = m.ws;
@@ -1357,10 +1357,10 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos) {
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
-            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, pos, s);
+            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, pos, s, tree ? tree->parent : nullptr);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai]);
+            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai], tree ? tree->mask : nullptr);
         }
         win_ffn(m, L, T, s);
         // --diag-dump: the window's rows after each layer, so the decode row can be compared with the

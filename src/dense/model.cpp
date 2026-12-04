@@ -93,7 +93,7 @@ int64_t widest_input(const Geometry& g) {
 }
 // a window's activation buffers for the widest input: the window gemm's bf16 rows, MMQ's q8_1 rows
 size_t act_slot(const Geometry& g) {
-    return) * (kBatch / kernels::wgemm::kRows) + 255) / 256 * 256;
+    return (kernels::wgemm::act_bytes(widest_input(g)) * (kBatch / kernels::wgemm::kRows) + 255) / 256 * 256;
 }
 size_t q8_slot(const Geometry& g) { return (prefill::mmq::q8_bytes(kBatch, widest_input(g)) + 255) / 256 * 256; }
 
