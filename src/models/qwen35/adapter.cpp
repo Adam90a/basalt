@@ -31,6 +31,18 @@
 namespace basalt::models::qwen35 {
 namespace {
 
+// The expert tier's admission of a miss that wants a card slot.  The same four numbers the other
+// tiered models use (hy4flash, ernie55):
+// CPU uses of a missed expert that earn it a slot on the card
+constexpr int kAdmitUses = 2;
+// copies a decode window may claim per row (a window's rows route to mostly different experts)
+constexpr int kClaimsPerRow = 128;
+// tokens after which the lookup counts that choose the main card's victims halve: the experts that
+// recur over hundreds of tokens keep their slots through runs of experts that come once
+constexpr int kVictimHalfLife = 256;
+// how many more lookups an admitted miss needs over its victim before promoting
+constexpr int kAdmitMargin = 2;
+
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
 bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
     const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
@@ -460,6 +472,337 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
         return L.router != nullptr;
     }
 
+<<<<<<< HEAD
+=======
+    // Whether the routed experts fit on the card in one allocation.  The dense weights, the KV cache and the session's
+    // scratch take their share first, so this asks the driver what is left and leaves the tier's own reserve.
+    bool experts_fit(const dense::Geometry& g, uint64_t bytes, bool force_tier) const {
+        // --diag-force-tier forces the tier on a model whose experts would fit, so the tier's path can be compared
+        // with the flat one on the same geometry.
+        if (force_tier) return false;
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return false;
+        // the tier's VRAM tier wants room of its own, and the modules that load after the experts do too
+        const uint64_t reserve = (uint64_t) (512ull << 20);
+        return bytes + reserve <= (uint64_t) free_bytes;
+    }
+
+    // The tier's spec: one entry per routed-expert layer, the pack's experts section, and the NVFP4 format the dense
+    // stack's experts are in (the CPU pool's dot product for them exists: src/kernels/cpu/nvfp4_avx2*.inc).
+    core::ExpertTierSpec tier_spec(const dense::Geometry& g, const core::ModelSources& srcs, bool mtp, const std::string& path,
+                                 int diag_tier_vram = -1, int diag_tier_ram = -1, int expert_cache = 0, int pool_workers = 0) {
+        core::ExpertTierSpec s;
+        s.area = "basalt qwen35moe";
+        s.name = "qwen35moe";
+        s.n_layers = g.n_layers;
+        s.n_expert = g.moe_experts;
+        // The experts that live on the card (the tier's homes), per layer.  -1 is sized from the free memory; 0 is
+        // sized from the reserve.  The tier's sizes can be fixed with --diag-tier-vram / --diag-tier-ram.
+        if (diag_tier_vram >= 0) s.diag_tier_vram = diag_tier_vram;
+        if (diag_tier_ram >= 0) s.diag_tier_ram = diag_tier_ram;
+        s.top_k = g.moe_used;
+        s.n_embd = g.n_embd;
+        s.n_ff = g.moe_ff;
+        const uint64_t blob = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
+        for (int l = 0; l < g.n_layers; ++l)
+            s.layers.push_back({GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, (uint64_t) l * blob * (uint64_t) g.moe_experts, blob, 0});
+        // The drafter's layer (the MTP) has its own experts, in the pack's own mtp/experts section: the tier's last
+        // layer, so the drafter's routed experts are placed like the body's.
+        if (mtp && srcs.mtp_experts.bytes > 0) {
+            const uint64_t mtp_blob = (srcs.mtp_experts.bytes + (uint64_t) g.moe_experts - 1) / (uint64_t) g.moe_experts;
+            // the tier's offsets are relative to its range (expert_tier.cpp reads range.offset + the layer's offset),
+            // so the drafter's offset is the distance from the body's section, and the range covers both.
+            const uint64_t mtp_rel = srcs.mtp_experts.offset - srcs.experts.offset;
+            s.layers.push_back({GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, mtp_rel, mtp_blob, 0});
+            s.n_layers = g.n_layers + 1;
+        }
+        s.path = path;                  // the tier opens the pack itself for its experts (fd -1: by path)
+        s.fd = pack_fd_;   // the tier registers the pack with the load plan by its descriptor
+        s.range = srcs.experts;
+        // the tier's range covers the body's experts and, when the drafter has its own, the drafter's beside them
+        if (mtp && srcs.mtp_experts.bytes > 0)
+            s.range.bytes = (srcs.mtp_experts.offset + srcs.mtp_experts.bytes) - srcs.experts.offset;
+        // The VRAM tier's slots over all the layers (0: what the free memory allows, -1: auto) and the CPU pool's threads.
+        s.expert_cache = expert_cache;
+        s.pool_workers = pool_workers;
+        // The card's slots are homes, not copies.  A copy is a temporary resident: the tier evicts it for the next
+        // lookup, so with more experts a layer than the card holds, nearly every lookup promotes one and the next
+        // drops it, and the card serves almost nothing (the tier's VRAM hit rate collapses).  A home stays: the card
+        // holds the same experts every window and the tier's copy churn stops.  The experts that do not fit the card
+        // live in RAM and the CPU pool computes them.
+        s.keep_homes = true;
+        // The admission of a miss that wants a card slot.  Left at their defaults, every miss that is not a repeat
+        // claims a slot, so the tier's claim queue (128 in flight) is full every window and the misses that follow are
+        // refused: the tier tries to promote millions of times and promotes 128.  These are the settings the other
+        // tiered models use (hy4flash, ernie55): a couple of CPU uses earn a slot, a window's rows each get their own
+        // budget, the lookup counts that choose the victims halve so an expert that recurs keeps its slot, and a
+        // promotion needs to be clearly hotter than the victim it would displace.
+        s.admit_uses = kAdmitUses;
+        s.claims_per_row = kClaimsPerRow;
+        s.victim_half_life = kVictimHalfLife;
+        s.admit_margin = kAdmitMargin;
+        s.vram_reserve_mib = 512;
+        s.peer_reserve_mib = 0;
+        return s;
+    }
+
+    // every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
+    // `experts` and `mtp/experts` sections in the start's pass
+    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err,
+                       int diag_tier_vram = -1, int diag_tier_ram = -1, bool force_tier = false, int expert_cache = 0,
+                       int pool_workers = 0) {
+        core::ModelFile file;
+        core::ModelSources srcs;
+        if (!file.open(path, err)) return false;
+        core::model_sources(file, srcs);
+        layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+        const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
+        if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
+            err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
+                  std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
+                  std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
+            return false;
+        }
+        // The experts fit on the card in one allocation, or they do not and the tier keeps them: its VRAM tier holds
+        // the hot ones, its host tier the rest (read from the pack), and its CPU pool the ones neither holds.  The tier
+        // is opened by the session that runs the model (dense/session.cpp), because the tier's size is planned from
+        // what the session leaves free.
+        if (!experts_fit(g, main_bytes + mtp_bytes, force_tier)) {
+            // The tier's reads go through the load plan, which reads the pack by the descriptor the tier registers it
+            // with (plan.file_fd).  So the adapter holds the pack open for the start's one pass over it.
+            pack_fd_ = platform::open_fd_utf8(path);
+            if (pack_fd_ < 0) {
+                err = "qwen35moe: cannot open " + path + " for the expert tier's reads";
+                return false;
+            }
+            tier_spec_.reset(new core::ExpertTierSpec(
+                tier_spec(g, srcs, mtp, path, diag_tier_vram, diag_tier_ram, expert_cache, pool_workers)));
+            return true;   // the model opens the tier and the experts stay in the pack
+        }
+        if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
+                  " MiB of experts";
+            return false;
+        }
+        const auto add = [&](const core::FileRange& r, uint64_t at) {
+            core::LoadItem it;
+            it.file = plan_file_;
+            it.off = r.offset;
+            it.bytes = r.bytes;
+            it.dev = experts_dev_ + at;
+            cudaGetDevice(&it.device);
+            plan_.add(it);
+        };
+        add(srcs.experts, 0);
+        if (mtp) add(srcs.mtp_experts, main_bytes);
+        dev_bytes_ += main_bytes + mtp_bytes;
+        return true;
+    }
+
+    // the pack's DFlash 2 block drafter (dflash.* tensors, qwen35.dflash.* metadata)
+    bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
+        if (!block_meta(gg, d, H, n_layers, err)) return false;
+        d.layers.clear();
+        d.present = false;
+        const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
+        const int layers = u("block_count"), ff = u("feed_forward_length");
+        if (ff <= 0) {
+            err = "qwen35: the pack's block drafter has an invalid feed_forward_length";
+            return false;
+        }
+        const int AQ = d.n_head * d.head_dim, KV = d.n_kv * d.head_dim, conv = 2 * 2 * (H / d.conv_group);
+        for (size_t j = 0; j < d.target_layers.size(); ++j) {
+            d.fc.emplace_back();
+            if (!linear(gg, "dflash.fc." + std::to_string(j), H, H, d.fc.back(), err)) return false;
+        }
+        d.hidden_norm = floats(gg, "dflash.hidden_norm.weight", H, err);
+        d.norm = floats(gg, "dflash.norm.weight", H, err);
+        if (!d.hidden_norm || !d.norm) return false;
+        for (int l = 0; l < layers; ++l) {
+            const std::string p = "dflash.blk." + std::to_string(l) + ".";
+            dense::BlockDrafter::Layer L;
+            L.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
+            L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
+            L.q_norm = floats(gg, p + "attn_q_norm.weight", d.head_dim, err);
+            L.k_norm = floats(gg, p + "attn_k_norm.weight", d.head_dim, err);
+            L.base_a = floats(gg, p + "attn_conv.base", 4 * (int64_t) H, err);
+            L.base_f = floats(gg, p + "ffn_conv.base", 4 * (int64_t) H, err);
+            if (!L.attn_norm || !L.ffn_norm || !L.q_norm || !L.k_norm || !L.base_a || !L.base_f ||
+                !linear(gg, p + "attn_q", AQ, H, L.q, err) || !linear(gg, p + "attn_k", KV, H, L.k, err) ||
+                !linear(gg, p + "attn_v", KV, H, L.v, err) || !linear(gg, p + "attn_output", H, AQ, L.o, err) ||
+                !linear(gg, p + "ffn_gate", ff, H, L.gate, err) || !linear(gg, p + "ffn_up", ff, H, L.up, err) ||
+                !linear(gg, p + "ffn_down", H, ff, L.down, err) || !linear(gg, p + "attn_conv", conv, H, L.conv_a, err) ||
+                !linear(gg, p + "ffn_conv", conv, H, L.conv_f, err))
+                return false;
+            d.layers.push_back(L);
+        }
+        d.sel_h = bf16(gg, "dflash.selector.hidden.weight", (int64_t) d.rank * H, err);
+        d.pred = bf16(gg, "dflash.selector.pred", (int64_t) d.rank * desc_.n_vocab, err);
+        d.succ = bf16(gg, "dflash.selector.succ", (int64_t) d.rank * desc_.n_vocab, err);
+        if (!d.sel_h || !d.pred || !d.succ) return false;
+        d.present = true;
+        return true;
+    }
+
+    // two BF16 tensors of different sizes in one buffer, the first then the second (a router's rows, then one more row)
+    const uint16_t* bf16_concat(const GgufFile& gg, const std::string& a, int64_t ea, const std::string& b, int64_t eb,
+                                std::string& err) {
+        const TensorInfo* ta = need(gg, a, kTypeBf16, ea, err);
+        const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, eb, err) : nullptr;
+        if (!tb) return nullptr;
+        void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
+        if (!d) return nullptr;
+        uint64_t at = 0;
+        for (const TensorInfo* t : {ta, tb}) {
+            queue(gg, *t, (char*) d + at);
+            at += tensor_payload_bytes(*t);
+        }
+        dev_bytes_ += at;
+        return (const uint16_t*) d;
+    }
+
+    const uint16_t* bf16(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err) {
+        const TensorInfo* t = need(gg, name, kTypeBf16, elems, err);
+        return t ? (const uint16_t*) upload(gg, *t, err) : nullptr;
+    }
+
+    const TensorInfo* need(const GgufFile& gg, const std::string& name, int type, int64_t elems, std::string& err) {
+        (void) gg;
+        auto it = tensors_.find(name);
+        if (it == tensors_.end()) {
+            err = "qwen35: the pack has no " + name;
+            return nullptr;
+        }
+        const TensorInfo* t = &it->second;
+        if ((int) t->type != type || (int64_t) t->elements() != elems) {
+            err = "qwen35: " + name + " is not the expected type and size";
+            return nullptr;
+        }
+        return t;
+    }
+
+    // One allocation on the current device for the tensors the load places there (on_card's), carved by take().
+    bool reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
+        uint64_t bytes = 0;
+        for (const TensorInfo& t : gg.tensors())
+            if (on_card(t.name, o, lo, hi)) bytes += weight_bytes(t);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        Block& b = blocks_[dev];
+        if (cudaMalloc((void**) &b.base, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            blocks_.erase(dev);
+            err = "qwen35: out of device memory for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB of weights on CUDA" +
+                  std::to_string(dev);
+            return false;
+        }
+        b.size = bytes;
+        return true;
+    }
+    // `bytes` of the current device's block (256-byte aligned)
+    void* take(uint64_t bytes, const std::string& name, std::string& err) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const auto it = blocks_.find(dev);
+        const uint64_t need = (bytes + 255) & ~(uint64_t) 255;
+        if (it == blocks_.end() || it->second.used + need > it->second.size) {
+            err = "qwen35: " + name + " does not fit the weights' block on CUDA" + std::to_string(dev);
+            return nullptr;
+        }
+        void* d = it->second.base + it->second.used;
+        it->second.used += need;
+        ++n_tensors_;
+        return d;
+    }
+
+    void* upload(const GgufFile& gg, const TensorInfo& t, std::string& err) {
+        void* d = take(tensor_payload_bytes(t), t.name, err);
+        if (!d) return nullptr;
+        queue(gg, t, d);
+        dev_bytes_ += tensor_payload_bytes(t);
+        return d;
+    }
+
+    // `t`'s bytes to device memory `dst` on the current device, read in the start's one pass
+    void queue(const GgufFile& gg, const TensorInfo& t, void* dst) {
+        core::LoadItem it;
+        it.file = queue_to_ == &plan_ ? plan_file_ : stage_file_;
+        it.off = gg.data_start() + t.offset;
+        it.bytes = tensor_payload_bytes(t);
+        it.dev = dst;
+        cudaGetDevice(&it.device);
+        queue_to_->add(it);
+    }
+
+    const float* floats(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err) {
+        const TensorInfo* t = need(gg, name, kTypeF32, elems, err);
+        return t ? (const float*) upload(gg, *t, err) : nullptr;
+    }
+
+    // two BF16 tensors in one buffer, the first then the second
+    const uint16_t* bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err) {
+        const TensorInfo* ta = need(gg, a, kTypeBf16, elems, err);
+        const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, elems, err) : nullptr;
+        if (!tb) return nullptr;
+        void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
+        if (!d) return nullptr;
+        uint64_t at = 0;
+        for (const TensorInfo* t : {ta, tb}) {
+            queue(gg, *t, (char*) d + at);
+            at += tensor_payload_bytes(*t);
+        }
+        dev_bytes_ += at;
+        return (const uint16_t*) d;
+    }
+
+    // `<base>.weight` (Q8_0, NVFP4_PLANES or F8_E4M3, rows x cols) and, for the last two, its tensor scale `<base>.scale`
+    // (F32 [1]; the F8 head's may be F32 [rows], a scale per row)
+    bool linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err) {
+        auto it = tensors_.find(base + ".weight");
+        if (it == tensors_.end()) {
+            err = "qwen35: the pack has no " + base + ".weight";
+            return false;
+        }
+        const int type = (int) it->second.type;
+        if (err = linear_type_error(base, it->second.type, rows, cols); !err.empty()) return false;
+        const TensorInfo* t = need(gg, base + ".weight", type, rows * cols, err);
+        if (!t || (int64_t) t->shape[0] != cols) {
+            if (err.empty()) err = "qwen35: " + base + ".weight has the wrong shape";
+            return false;
+        }
+        l.type = type;
+        l.rows = rows;
+        l.cols = cols;
+        l.w = upload(gg, *t, err);
+        if (!l.w) return false;
+        if (type == kTypeNvfp4Planes || type == kTypeF8) {
+            auto sc = tensors_.find(base + ".scale");
+            if (type == kTypeF8 && base == "output" && sc != tensors_.end() && (int64_t) sc->second.elements() == rows && rows > 1) {
+                l.row_scales = floats(gg, base + ".scale", rows, err);
+                return l.row_scales != nullptr;
+            }
+            l.scale = floats(gg, base + ".scale", 1, err);
+            if (!l.scale) return false;
+        }
+        return true;
+    }
+
+    model::ModelDesc desc_;
+    dense::ModelPtr model_;
+    std::map<std::string, TensorInfo> tensors_;
+    struct Block {
+        uint8_t* base = nullptr;
+        uint64_t size = 0, used = 0;
+    };
+    std::map<int, Block> blocks_;        // per CUDA device: its weights, one allocation
+    size_t n_tensors_ = 0;
+    uint64_t dev_bytes_ = 0;
+    void* embd_ = nullptr;
+    bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
+    uint64_t layer_bytes_ = 0;           // one layer's
+>>>>>>> 59621b65 (the qwen35moe tier: a miss earns a card slot, instead of every miss claiming one)
     std::unique_ptr<core::ExpertTierSpec> tier_spec_;   // the tier's spec, when the experts do not fit on the card
     int pack_fd_ = -1;          // the pack, held open for the tier's reads through the load plan
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
