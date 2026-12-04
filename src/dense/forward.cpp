@@ -242,7 +242,7 @@ void dump_conv_norms(const Model& m, const char* tag, int gi, const Tp* h, int C
 
 
 // --diag-dump: the GDN's fp32 output (b.y) for one row, so the chunk's and the window's can be compared.
-void dump_gdn_y(const Model& m, const char* tag, int gi, const float* y, int T, int VD, int row, cudaStream_t s) {
+void dump_gdn_y(const Model& m, const char* tag, int gi, const float* y, int VD, int row, cudaStream_t s) {
     if (m.o.diag_dump.empty() || gi != 0) return;
     std::vector<float> v((size_t) VD);
     cudaStreamSynchronize(s);
@@ -493,12 +493,6 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     {   // DIAGNOSTIC: the window's position base (pos) and its cell base (b.pos0) must agree, or the rows are
         // written to one cell range while their positions point at another: the content shifts by the
         // difference (the first row furthest, a special at the tail not at all).
-        int32_t c0h = -1;
-        cudaMemcpy(&c0h, b.pos0, sizeof c0h, cudaMemcpyDeviceToHost);
-        if (getenv("BASALT_DEBUG_CELL_BASE")) {
-            basalt::log::info("basalt", "prompt KV: the positions start at %lld, the cells at %d (T=%d)",
-                              (long long) pos, (int) c0h, (int) T);
-        }
     }
     const int32_t* cells = pos0_dev ? pos0_dev : b.pos0;   // the window's own cell base (the drafter's is its own)
     const int32_t* wpos = pos_dev ? pos_dev : b.pos;       // and its own positions (the drafter's are its own)
@@ -1078,13 +1072,6 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     gemm(m, L.v, b.v, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, nullptr, q8, far_kv);
-    if (getenv("BASALT_DEBUG_CELL_BASE")) {
-        // the prompt path's rows: the positions they carry (b.pos) and the cell they are written to (pos)
-        int32_t p0 = -1;
-        cudaMemcpy(&p0, b.pos, sizeof p0, cudaMemcpyDeviceToHost);
-        basalt::log::info("basalt", "prompt chunk: the rows' positions start at %d, the cells at %lld (T=%d)",
-                          (int) p0, (long long) pos, (int) T);
-    }
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(kChunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
     dump_attn_q(m, "chk", b.qo, T, pos, s);
@@ -1122,8 +1109,17 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
         kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
         kernels::gdn_conv(hist, bf(b.qkv), L.conv, bf(b.hc), T, s, HV);
         if (f8) {
-            kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
-                                         (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
+            // --diag-dump: the state before and after this chunk's recurrence, so the state the decode
+            // reads can be compared with the state the chunk leaves
+            {
+                static int chunk_no = 0;
+                const std::string tag = "chk" + std::to_string(chunk_no++);
+                dump_gdn_state(m, (tag + "pre").c_str(), gi, state, st.gdn_floats, s);
+                kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
+                                             (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
+                dump_gdn_state(m, (tag + "post").c_str(), gi, state, st.gdn_floats, s);
+                dump_gdn_y(m, "chk", gi, b.y, VD, T - 1, s);
+            }
             chunk_residual_f8(m, L.out, T, s);
             return;
         }
@@ -2164,7 +2160,7 @@ void mtp_upload(Model& m, SessionState& st, int n, int64_t c0, const int32_t* po
     WindowScratch& b = m.ws;
     std::vector<int32_t> p3;
     if (pos3 == nullptr) text_positions(p3, n, c0, st.rope_delta);
-    const int32_t bounds[2] = {0, n}, first[2] = {(int32_t) c0, 0};
+    const int32_t first[2] = {(int32_t) c0, 0};
     cudaMemcpyAsync(b.dpos0, first, sizeof first, cudaMemcpyHostToDevice, s);   // the drafter's own: it must not
     // clobber the main window's cell base, whose captured graph reads it at replay
     cudaMemcpyAsync(b.dpos, pos3 ? pos3 : p3.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);

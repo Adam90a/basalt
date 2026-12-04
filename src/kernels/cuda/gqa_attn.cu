@@ -1480,14 +1480,6 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
             best = {8, s};
         }
     }
-    if (getenv("BASALT_DEBUG_PLAN")) {
-        static std::atomic<int> once{0};
-        if (once.fetch_add(1) < 24) {
-            std::fprintf(stderr, "plan_prompt_i8: n_head=%d T=%lld cells=%lld sms=%d -> warps=%d splits=%d cost=%.2f\n",
-                         n_head, (long long) T, (long long) cells, sms, best.warps, best.splits, best_cost);
-            std::fflush(stderr);
-        }
-    }
     return best;
 }
 

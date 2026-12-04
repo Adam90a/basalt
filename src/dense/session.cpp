@@ -1423,28 +1423,6 @@ private:
                         cleared = false;
                 }
             })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-            // DIAGNOSTIC (BASALT_DEBUG_CLEAR_KV): zero the K/V cells too, to test whether a request's answer is
-            // read out of cells a previous request left behind
-            if (getenv("BASALT_DEBUG_CLEAR_KV") && m_.n_attn) {
-                const size_t vals = (size_t) m_.g.n_kv * m_.g.head_dim;   // the values of one cell
-                const size_t near = (size_t) resident_cells(m_.o.max_context, m_.o.kv_resident);
-                for (int i = 0; i < m_.n_attn; ++i) {
-                    if (st_.kc[(size_t) i]) {
-                        const size_t bytes = vals * 2 * near;   // the fp16 cache: K and V, halfs
-                        if (cudaMemsetAsync(st_.kc[(size_t) i], 0, bytes, st_.stream) != cudaSuccess) cleared = false;
-                        if (cudaMemsetAsync(st_.vc[(size_t) i], 0, bytes, st_.stream) != cudaSuccess) cleared = false;
-                    }
-                    kernels::KvInt8& q = st_.kq[(size_t) i];
-                    if (q.k) {
-                        const size_t code = kernels::kv_code_bytes(vals * near, m_.o.kv_fp4);
-                        const size_t scale = kernels::kv_scale_bytes(vals * near, m_.o.kv_fp4) / 2;
-                        if (cudaMemsetAsync(q.k, 0, code, st_.stream) != cudaSuccess) cleared = false;
-                        if (cudaMemsetAsync(q.v, 0, code, st_.stream) != cudaSuccess) cleared = false;
-                        if (q.ks) { if (cudaMemsetAsync(q.ks, 0, scale, st_.stream) != cudaSuccess) cleared = false; }
-                        if (q.vs) { if (cudaMemsetAsync(q.vs, 0, scale, st_.stream) != cudaSuccess) cleared = false; }
-                    }
-                }
-            }
             if (!cleared) return fail("clearing the recurrent state failed");
             return {};
         }
@@ -1458,11 +1436,6 @@ private:
         pend_T_ = std::max(pend_T_, 0);
         const int T = pend_T_;
         pend_T_ = 0;
-        if (getenv("BASALT_DEBUG_COMMIT")) {
-            std::fprintf(stderr, "settle: pos %lld, the pending window's pos %lld -> n %lld rows (the window's T %d)\n",
-                         (long long) pos, (long long)(pos - n), (long long) n, T);
-            std::fflush(stderr);
-        }
         if (n < 0 || n > T) return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
         wide_ = n >= std::max(2, m_.w.dflash.block - 2);
         // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
