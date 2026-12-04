@@ -33,8 +33,12 @@ namespace {
 
 // The expert tier's admission of a miss that wants a card slot.  The same four numbers the other
 // tiered models use (hy4flash, ernie55):
-// CPU uses of a missed expert that earn it a slot on the card
-constexpr int kAdmitUses = 2;
+// CPU uses of a missed expert that earn it a slot on the card.  The other tiered models use 2, but the 122B's
+// working set is far larger than its card, so a slot that is won after two uses is won by an expert that comes
+// once: the copy in and the copy out cost more than the CPU's share of the work saves.  Sixteen uses picks the
+// experts that recur, and the decode rate is the best of the sweep (37.1 tok/s against 32.8 at two uses and 35.9
+// with no promotion at all).
+constexpr int kAdmitUses = 16;
 // copies a decode window may claim per row (a window's rows route to mostly different experts)
 constexpr int kClaimsPerRow = 128;
 // tokens after which the lookup counts that choose the main card's victims halve: the experts that
