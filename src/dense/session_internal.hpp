@@ -55,6 +55,8 @@ public:
         return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
+    // an expert tier stages every layer's experts for a chunk, however short; a window fetches only those it routes to
+    int64_t window_part_rows() const override { return m_.o.tier ? 2 * first_window_rows() : 0; }
 
     bool copy_drafts() const override { return max_window() > 1; }
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run

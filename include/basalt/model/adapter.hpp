@@ -346,6 +346,9 @@ public:
     /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
     virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
+    /// The longest part of a prompt, in rows, that is read as decode windows of first_window_rows() instead of a chunk
+    /// (0: none). For a model whose chunk read costs about the same however short it is.
+    virtual int64_t window_part_rows() const { return 0; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
     /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's

@@ -255,6 +255,10 @@ Flow SessionRequest::read_to(int64_t to) {
         if (to == n - 1)
             if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
+    // A short part that costs a whole chunk read is read as windows; the checkpoint it ends with is saved below.
+    if (fw <= 1 && part_in_windows(at, to, rt_.session().window_part_rows()) && (ck_to < 0 || ck_to == to) &&
+        next_block_ >= blocks_.size() && ppl == nullptr)
+        if (const Flow flow = read_windows(to, rt_.session().first_window_rows()); flow != Flow::proceed) return flow;
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
     if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;

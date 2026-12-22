@@ -174,6 +174,12 @@ void tail_window() {
     check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
     check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
     check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+    using basalt::program::serve::part_in_windows;
+    check(part_in_windows(100, 164, 64), "part: exactly rows accepted");
+    check(!part_in_windows(100, 165, 64), "part: rows+1 rejected");
+    check(!part_in_windows(0, 10, 64), "part: the prompt's start rejected");
+    check(!part_in_windows(100, 100, 64), "part: an empty part rejected");
+    check(!part_in_windows(100, 101, 0), "part: a session without it rejected");
 
     using basalt::program::serve::window_counter;
     bool counters = true;

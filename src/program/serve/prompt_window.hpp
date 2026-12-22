@@ -91,6 +91,10 @@ inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_
     return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
+/// A part of a prompt, `at`..`to`, short enough to be read as decode windows (`rows`: the session's window_part_rows).
+/// Only past the prompt's start: a chunk read begins a conversation.
+inline bool part_in_windows(int64_t at, int64_t to, int64_t rows) { return at > 0 && to > at && to - at <= rows; }
+
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
